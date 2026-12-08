@@ -7,7 +7,7 @@ XRay Engine Tools — STALKER Shading + LAS Fork
 
 В первую очередь для быстрого импорта и работы в блендере. Скорее всего, функции для моддинга сталкера со временем отвалятся.
 
-Наш тг и связь с нами: t.me/stalker_blender
+Наш тг и связь с нами: [Telegram](https://t.me/stalker_blender)
 
 ---
 
