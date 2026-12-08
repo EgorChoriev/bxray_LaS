@@ -1,4 +1,4 @@
-# Blender-Xray Like a Stalker 
+# Like a Stalker | LaS
 XRay Engine Tools — STALKER Shading + LAS Fork
 
 Форк аддона **blender-xray** для **Blender 4.x / 5.2+**, заточенный под быстрый импорт граф.ресурсов из файлов игр **S.T.A.L.K.E.R.**
