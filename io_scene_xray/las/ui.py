@@ -792,7 +792,7 @@ class LAS_PT_culling(bpy.types.Panel):
 # Edit these paragraphs anytime to customize the Info panel text!
 # Long lines automatically wrap to fit the current N-panel width.
 INFO_TEXT_LINES = (
-    'XRay Engine Tools + STALKER Shading + LAS',
+    'bxray_LaS',
     'Здесь можно написать любые заметки, описание, ссылки и контакты — длинный текст автоматически переносится на 2, 3, 4 и более строк под ширину панели.',
 )
 

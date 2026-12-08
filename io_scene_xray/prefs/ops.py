@@ -113,7 +113,7 @@ class XRAY_OT_move_gamedata_entry(utils.ie.BaseOperator):
 class XRAY_OT_open_addon_prefs(utils.ie.BaseOperator):
     bl_idname = 'io_scene_xray.open_addon_prefs'
     bl_label = 'Addon Preferences'
-    bl_description = 'Open XRay Engine Tools addon preferences (Paths / Gamedata list)'
+    bl_description = 'Open bxray_LaS addon preferences (Paths / Gamedata list)'
 
     def execute(self, context):
         bpy.ops.preferences.addon_show(module='io_scene_xray')
