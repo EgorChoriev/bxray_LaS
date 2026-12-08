@@ -793,7 +793,7 @@ class LAS_PT_culling(bpy.types.Panel):
 # Long lines automatically wrap to fit the current N-panel width.
 INFO_TEXT_LINES = (
     'bxray_LaS',
-    'Здесь можно написать любые заметки, описание, ссылки и контакты — длинный текст автоматически переносится на 2, 3, 4 и более строк под ширину панели.',
+    'Привет! Наш тг: t.me/stalker_blender. Пока больше не знаю что написать :D',
 )
 
 
