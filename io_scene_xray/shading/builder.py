@@ -176,7 +176,7 @@ def _setup_basic_shading(
     # Load detail + detail bump/bump#
     detail_img = metadata.load_existing_image(
         maps.get('detail_path'),
-        colorspace='sRGB',
+        colorspace='Non-Color',
         alpha_mode='STRAIGHT',
     )
     if detail_img:
@@ -335,7 +335,7 @@ def _setup_advanced_shading(
     # Load detail + detail bump/bump#
     detail_img = metadata.load_existing_image(
         maps.get('detail_path'),
-        colorspace='sRGB',
+        colorspace='Non-Color',
         alpha_mode='STRAIGHT',
     )
     if detail_img:
@@ -492,7 +492,7 @@ def _setup_terrain_shading(
         ch = channels.get(ch_key) or {}
         det_img = metadata.load_existing_image(
             ch.get('path'),
-            colorspace='sRGB',
+            colorspace='Non-Color',
             alpha_mode='STRAIGHT',
         )
         if det_img is not None:
