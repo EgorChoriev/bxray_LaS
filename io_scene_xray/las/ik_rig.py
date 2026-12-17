@@ -140,6 +140,7 @@ def _is_las_bone_name(name):
         name.startswith(IK_PREFIX)
         or name.startswith(POLE_PREFIX)
         or name.startswith(MCH_PREFIX)
+        or name.startswith('LAS_Finger_')
     )
 
 
@@ -969,4 +970,6 @@ def remove_stalker_ik_rig(arm_obj):
                     pass
 
     view_layer.update()
+    if 'las_hud_rig' in arm_obj:
+        del arm_obj['las_hud_rig']
     return removed

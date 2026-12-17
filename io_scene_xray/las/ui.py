@@ -11,6 +11,7 @@ from . import assets
 from . import fog
 from . import fx
 from . import ik_rig
+from . import hud_hands
 from . import ops
 from . import skybox_dds
 from . import sticker
@@ -720,6 +721,85 @@ class LAS_PT_ik_rig(bpy.types.Panel):
 
 
 # ==============================================================================
+# 7b. HUD Hands & IK
+# ==============================================================================
+
+class LAS_PT_hud_hands(bpy.types.Panel):
+    bl_label = 'HUD Hands & IK'
+    bl_idname = 'LAS_PT_hud_hands'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = LAS_TAB_CATEGORY
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        settings = context.scene.las_settings
+        scope_all = (settings.gamedata_browse_scope == 'ALL')
+
+        # 1. HUD Hands Importer
+        hbox = layout.box()
+        hhead = hbox.row(align=True)
+        entries = hud_hands.scan_hud_hands(force_refresh=False, include_all_gamedatas=scope_all)
+        hhead.label(text=f'HUD Hands ({len(entries)})', icon='VIEW_PAN')
+        hhead.operator(ops.LAS_OT_refresh_hud_hands.bl_idname, text='', icon='FILE_REFRESH')
+
+        hcol = hbox.column(align=True)
+        hcol.prop(settings, 'hud_hands_enum', text='')
+        hcol.prop(settings, 'hud_auto_rig_on_import')
+        irow = hbox.row()
+        irow.scale_y = 1.2
+        irow.operator(ops.LAS_OT_import_hud_hands.bl_idname, icon='IMPORT')
+
+        # 2. HUD Hands IK + Aligned Finger Rig
+        arm = anim.find_character_armature(context.active_object)
+        if arm is None or not hud_hands.is_hud_hands_armature(arm):
+            return
+
+        if not ik_rig.has_ik_rig(arm):
+            rbox = layout.box()
+            rbox.label(text=f'{arm.name}: HUD skeleton ready', icon='OUTLINER_OB_ARMATURE')
+            rrow = rbox.row()
+            rrow.scale_y = 1.25
+            rrow.operator(ops.LAS_OT_create_hud_hands_ik.bl_idname, icon='CON_KINEMATIC')
+            return
+
+        rbox = layout.box()
+        head = rbox.row(align=True)
+        head.label(text=f'HUD Rig: {arm.name}', icon='CON_KINEMATIC')
+        head.operator(ops.LAS_OT_enter_pose_mode.bl_idname, text='Pose', icon='POSE_HLT')
+
+        srow = rbox.row(align=True)
+        srow.scale_y = 1.15
+        srow.operator(ops.LAS_OT_snap_hud_ik.bl_idname, icon='SNAP_ON')
+
+        only_ik = ik_rig.is_only_ik_bones_visible(arm)
+        vrow = rbox.row(align=True)
+        vrow.operator(
+            ops.LAS_OT_toggle_ik_visibility.bl_idname,
+            text='Show All Bones' if only_ik else 'Only Clean Controls',
+            icon='HIDE_OFF' if only_ik else 'HIDE_ON',
+            depress=only_ik,
+        )
+
+        ibox = layout.box()
+        ibox.label(text='HUD IK / Fingers Blend (R+X+X = Curl)', icon='DRIVER')
+        icol = ibox.column(align=True)
+        icol.prop(settings, 'hud_ik_arm_l', slider=True)
+        icol.prop(settings, 'hud_ik_arm_r', slider=True)
+        icol.prop(settings, 'hud_ik_fingers', slider=True)
+
+        qrow = ibox.row(align=True)
+        all_ik = qrow.operator(ops.LAS_OT_set_all_hud_ik.bl_idname, text='All IK (1.0)')
+        all_ik.value = 1.0
+        all_fk = qrow.operator(ops.LAS_OT_set_all_hud_ik.bl_idname, text='All Anim (0.0)')
+        all_fk.value = 0.0
+
+        drow = layout.row()
+        drow.operator(ops.LAS_OT_remove_ik_rig.bl_idname, icon='TRASH')
+
+
+# ==============================================================================
 # 8. Camera Culling (Frustum Culling + Split Combined Objects & Fix Pivots)
 # ==============================================================================
 
@@ -859,6 +939,7 @@ classes = (
     LAS_PT_shading,
     LAS_PT_animations,
     LAS_PT_ik_rig,
+    LAS_PT_hud_hands,
     LAS_PT_culling,
     LAS_PT_info,
 )

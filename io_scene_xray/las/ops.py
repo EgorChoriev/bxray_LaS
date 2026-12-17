@@ -11,6 +11,7 @@ from . import assets
 from . import fog
 from . import fx
 from . import ik_rig
+from . import hud_hands
 from . import optimizer
 from . import culling
 from . import skybox_dds
@@ -31,6 +32,7 @@ _OMF_ENUM_CACHE = []
 _MODEL_ENUM_CACHE = []
 _LOADED_ACT_ENUM_CACHE = []
 _PFX_ENUM_CACHE = []
+_HUD_HANDS_ENUM_CACHE = []
 _UPDATING_WEATHER = False
 
 
@@ -281,6 +283,21 @@ def _get_pfx_enum_items(self, context):
             break
     _PFX_ENUM_CACHE = items
     return _PFX_ENUM_CACHE
+
+
+def _get_hud_hands_enum_items(self, context):
+    global _HUD_HANDS_ENUM_CACHE
+    entries = hud_hands.scan_hud_hands(
+        force_refresh=False,
+        include_all_gamedatas=_is_all_gamedatas_scope(self),
+    )
+    items = []
+    for idx, (full_path, disp, rel) in enumerate(entries):
+        items.append((full_path, disp, rel, 'VIEW_PAN', idx))
+    if not items:
+        items.append(('__NONE__', 'No HUD hands found in gamedata/meshes', '', 'INFO', 0))
+    _HUD_HANDS_ENUM_CACHE = items
+    return _HUD_HANDS_ENUM_CACHE
 
 
 # ==============================================================================
@@ -765,6 +782,39 @@ class LASSceneSettings(bpy.types.PropertyGroup):
         min=0.0, max=1.0, subtype='FACTOR',
         get=_make_ik_getter('eyes', 1.0),
         set=_make_ik_setter('eyes'),
+    )
+
+    # --- HUD Hands & IK ---
+    hud_hands_enum: bpy.props.EnumProperty(
+        name='HUD Hands',
+        description='Select first-person HUD hands model from gamedata/meshes (e.g. wpn_hand_01)',
+        items=_get_hud_hands_enum_items,
+    )
+    hud_auto_rig_on_import: bpy.props.BoolProperty(
+        name='Auto-Build IK + Aligned Fingers',
+        description='Automatically attach 2-bone Arm IK and aligned finger curl controls right on import',
+        default=True,
+    )
+    hud_ik_arm_l: bpy.props.FloatProperty(
+        name='Left Arm IK',
+        description='0.0 = Original Animation (FK), 1.0 = Custom IK Handle',
+        min=0.0, max=1.0, subtype='FACTOR',
+        get=_make_ik_getter('hud_arm_l', 1.0),
+        set=_make_ik_setter('hud_arm_l'),
+    )
+    hud_ik_arm_r: bpy.props.FloatProperty(
+        name='Right Arm IK',
+        description='0.0 = Original Animation (FK), 1.0 = Custom IK Handle',
+        min=0.0, max=1.0, subtype='FACTOR',
+        get=_make_ik_getter('hud_arm_r', 1.0),
+        set=_make_ik_setter('hud_arm_r'),
+    )
+    hud_ik_fingers: bpy.props.FloatProperty(
+        name='Aligned Fingers Ctrl',
+        description='0.0 = Original Animation (FK), 1.0 = Clean Aligned Finger Controls (R->X->X curls)',
+        min=0.0, max=1.0, subtype='FACTOR',
+        get=_make_ik_getter('fingers', 1.0),
+        set=_make_ik_setter('fingers'),
     )
 
     # --- Ambient Zone Particles ---
@@ -1632,6 +1682,112 @@ class LAS_OT_remove_ik_rig(bpy.types.Operator):
 
 
 # ==============================================================================
+# HUD Hands & IK Operators
+# ==============================================================================
+
+class LAS_OT_refresh_hud_hands(bpy.types.Operator):
+    bl_idname = 'las.refresh_hud_hands'
+    bl_label = 'Refresh HUD Hands'
+    bl_description = 'Rescan gamedata/meshes for HUD hands models'
+
+    def execute(self, context):
+        scope_all = _is_all_gamedatas_scope(context.scene.las_settings)
+        entries = hud_hands.scan_hud_hands(force_refresh=True, include_all_gamedatas=scope_all)
+        self.report({'INFO'}, f'Found {len(entries)} HUD hands model(s)')
+        return {'FINISHED'}
+
+
+class LAS_OT_import_hud_hands(bpy.types.Operator):
+    bl_idname = 'las.import_hud_hands'
+    bl_label = 'Import HUD Hands'
+    bl_description = 'Import selected HUD hands model at 3D cursor and optionally build IK + aligned fingers rig'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        settings = context.scene.las_settings
+        path = settings.hud_hands_enum
+        if not path or path == '__NONE__' or not os.path.isfile(path):
+            self.report({'WARNING'}, 'No HUD hands model selected')
+            return {'CANCELLED'}
+        try:
+            objs = assets.import_gamedata_model(path, place_at_cursor=True)
+        except Exception as err:
+            self.report({'ERROR'}, f'HUD hands import failed: {err}')
+            return {'CANCELLED'}
+
+        arm = next((o for o in objs if o.type == 'ARMATURE'), None)
+        if settings.hud_auto_rig_on_import and arm is not None and hud_hands.is_hud_hands_armature(arm):
+            try:
+                res = hud_hands.create_hud_hands_ik_rig(arm, default_influence=1.0, auto_snap=True, hide_orig_bones=True)
+                self.report(
+                    {'INFO'},
+                    f'Imported {os.path.basename(path)} + IK Rig ({len(res["arms"])} arms, {res["fingers"]} aligned finger bones)',
+                )
+                return {'FINISHED'}
+            except Exception as err:
+                self.report({'WARNING'}, f'Imported {os.path.basename(path)}, but IK failed: {err}')
+                return {'FINISHED'}
+
+        self.report({'INFO'}, f'Imported {os.path.basename(path)} ({len(objs)} object(s))')
+        return {'FINISHED'}
+
+
+class LAS_OT_create_hud_hands_ik(bpy.types.Operator):
+    bl_idname = 'las.create_hud_hands_ik'
+    bl_label = 'Build HUD Hands IK + Fingers'
+    bl_description = 'Create 2-bone Arm IK + aligned finger curl controls (fixes crooked local axes on HUD hands)'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        arm = anim.find_character_armature(context.active_object)
+        if arm is None:
+            self.report({'WARNING'}, 'Select a HUD Hands Armature or Mesh first')
+            return {'CANCELLED'}
+        try:
+            res = hud_hands.create_hud_hands_ik_rig(arm, default_influence=1.0, auto_snap=True, hide_orig_bones=True)
+        except Exception as err:
+            self.report({'ERROR'}, str(err))
+            return {'CANCELLED'}
+        self.report({'INFO'}, f'Built HUD IK Rig on {arm.name}: {len(res["arms"])} arms, {res["fingers"]} finger bones')
+        return {'FINISHED'}
+
+
+class LAS_OT_snap_hud_ik(bpy.types.Operator):
+    bl_idname = 'las.snap_hud_ik'
+    bl_label = 'Snap HUD IK to Pose'
+    bl_description = 'Align HUD hand IK targets and elbow poles to the current animated pose'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        arm = anim.find_character_armature(context.active_object)
+        if arm is None or not ik_rig.has_ik_rig(arm):
+            self.report({'WARNING'}, 'Select HUD Hands with active IK Rig')
+            return {'CANCELLED'}
+        cnt = hud_hands.snap_hud_ik_to_pose(arm)
+        self.report({'INFO'}, f'Snapped {cnt} HUD arm IK chain(s) to current pose')
+        return {'FINISHED'}
+
+
+class LAS_OT_set_all_hud_ik(bpy.types.Operator):
+    bl_idname = 'las.set_all_hud_ik'
+    bl_label = 'Set All HUD IK Influence'
+    bl_description = 'Switch HUD Arms & Fingers between Custom IK (1.0) and Original Animation (0.0)'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    value: bpy.props.FloatProperty(default=1.0, min=0.0, max=1.0)
+
+    def execute(self, context):
+        arm = anim.find_character_armature(context.active_object)
+        if arm is None or not ik_rig.has_ik_rig(arm):
+            return {'CANCELLED'}
+        for key in ('hud_arm_l', 'hud_arm_r', 'fingers'):
+            ik_rig.set_limb_ik_influence(arm, key, self.value)
+        mode_lbl = 'Custom IK (1.0)' if self.value >= 0.5 else 'Animation FK (0.0)'
+        self.report({'INFO'}, f'HUD Hands set to {mode_lbl}')
+        return {'FINISHED'}
+
+
+# ==============================================================================
 # Level Performance Optimizer & Duplicate Material Merger Operators
 # ==============================================================================
 
@@ -2203,6 +2359,11 @@ classes = (
     LAS_OT_toggle_ik_visibility,
     LAS_OT_enter_pose_mode,
     LAS_OT_remove_ik_rig,
+    LAS_OT_refresh_hud_hands,
+    LAS_OT_import_hud_hands,
+    LAS_OT_create_hud_hands_ik,
+    LAS_OT_snap_hud_ik,
+    LAS_OT_set_all_hud_ik,
     LAS_OT_analyze_scene,
     LAS_OT_merge_duplicate_materials,
     LAS_OT_merge_static_meshes,
