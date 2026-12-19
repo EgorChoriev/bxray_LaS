@@ -552,6 +552,51 @@ def _shift_fcurve_y(fc, shift):
     fc.update()
 
 
+def unwrap_action_euler_fcurves(action, slot=None):
+    """Remove +/-360 deg discontinuities INSIDE a single Action's rotation_euler F-Curves."""
+    if action is None:
+        return 0
+    two_pi = 2.0 * math.pi
+    fixed_curves = 0
+    for fc in get_action_fcurves(action, slot):
+        if 'rotation_euler' not in fc.data_path or len(fc.keyframe_points) < 2:
+            continue
+        kps = fc.keyframe_points
+        prev_y = kps[0].co[1]
+        changed = False
+        for i in range(1, len(kps)):
+            kp = kps[i]
+            diff = kp.co[1] - prev_y
+            shift = -round(diff / two_pi) * two_pi
+            if shift != 0.0:
+                kp.co[1] += shift
+                kp.handle_left[1] += shift
+                kp.handle_right[1] += shift
+                changed = True
+            prev_y = kp.co[1]
+        if changed:
+            fc.update()
+            fixed_curves += 1
+    return fixed_curves
+
+
+def _eval_strip_fcurve_at_scene_frame(strip, fc, scene_frame):
+    """Evaluate a strip's F-Curve at a given scene frame (handles overlapping Blend In/Out & scale)."""
+    if not fc.keyframe_points:
+        return 0.0
+    if scene_frame >= strip.frame_end:
+        return fc.keyframe_points[-1].co[1]
+    if scene_frame <= strip.frame_start:
+        return fc.keyframe_points[0].co[1]
+    scale = max(1e-5, float(getattr(strip, 'scale', 1.0)))
+    act_len = max(1e-5, float(strip.action_frame_end - strip.action_frame_start))
+    local_offset = (scene_frame - strip.frame_start) / scale
+    if getattr(strip, 'repeat', 1.0) > 1.0:
+        local_offset = local_offset % act_len
+    act_frame = strip.action_frame_start + local_offset
+    return float(fc.evaluate(act_frame))
+
+
 def _copy_action_preserving_slot(strip, orig_action, orig_slot):
     """Make a Single-User copy of orig_action and rebind strip.action_slot cleanly in Blender 5.2+."""
     new_act = orig_action.copy()
@@ -575,7 +620,7 @@ def _copy_action_preserving_slot(strip, orig_action, orig_slot):
 
 
 def fix_nla_euler_flips(arm_obj, make_single_user=True):
-    """Unwrap +/-180 deg Euler rotation jumps across chronological NLA strips to prevent 360 deg flips."""
+    """Unwrap +/-180 deg Euler jumps both INSIDE each Action and ACROSS NLA strip junctions."""
     if not arm_obj or not arm_obj.animation_data or not arm_obj.animation_data.nla_tracks:
         return {'actions': 0, 'strips': 0, 'curves_shifted': 0, 'copies': 0}
 
@@ -586,7 +631,8 @@ def fix_nla_euler_flips(arm_obj, make_single_user=True):
     ]
     strips.sort(key=lambda s: s.frame_start)
 
-    last_val = {}
+    # Track the latest (strip, fcurve) per (data_path, array_index) so overlapping blends evaluate accurately
+    last_strip_fc = {}
     processed_actions = set()
     curves_shifted = 0
     copies_created = 0
@@ -594,16 +640,24 @@ def fix_nla_euler_flips(arm_obj, make_single_user=True):
     for strip in strips:
         action = strip.action
         slot = getattr(strip, 'action_slot', None)
+
+        # 1. First, unwrap any internal -179 -> +179 jumps INSIDE this Action (once per unique Action)
+        if action not in processed_actions:
+            curves_shifted += unwrap_action_euler_fcurves(action, slot)
+
         fcurves = get_action_fcurves(action, slot)
 
+        # 2. If this Action is reused later in NLA with a conflicting 360 deg offset, make Single-User copy
         if action in processed_actions:
             needs_shift = False
             for fc in fcurves:
                 if 'rotation_euler' not in fc.data_path or not fc.keyframe_points:
                     continue
                 key = (fc.data_path, fc.array_index)
-                if key in last_val:
-                    diff = fc.keyframe_points[0].co[1] - last_val[key]
+                if key in last_strip_fc:
+                    prev_s, prev_fc = last_strip_fc[key]
+                    ref_val = _eval_strip_fcurve_at_scene_frame(prev_s, prev_fc, strip.frame_start)
+                    diff = fc.keyframe_points[0].co[1] - ref_val
                     if round(diff / two_pi) != 0:
                         needs_shift = True
                         break
@@ -612,6 +666,7 @@ def fix_nla_euler_flips(arm_obj, make_single_user=True):
                 fcurves = get_action_fcurves(action, slot)
                 copies_created += 1
 
+        # 3. Align this strip's Euler curves to the previous strip at the exact junction/overlap frame
         can_modify = action not in processed_actions
         for fc in fcurves:
             if 'rotation_euler' not in fc.data_path or not fc.keyframe_points:
@@ -620,14 +675,16 @@ def fix_nla_euler_flips(arm_obj, make_single_user=True):
             key = (fc.data_path, fc.array_index)
             start_val = fc.keyframe_points[0].co[1]
 
-            if can_modify and key in last_val:
-                diff = start_val - last_val[key]
+            if can_modify and key in last_strip_fc:
+                prev_s, prev_fc = last_strip_fc[key]
+                ref_val = _eval_strip_fcurve_at_scene_frame(prev_s, prev_fc, strip.frame_start)
+                diff = start_val - ref_val
                 shift = -round(diff / two_pi) * two_pi
                 if shift != 0.0:
                     _shift_fcurve_y(fc, shift)
                     curves_shifted += 1
 
-            last_val[key] = fc.keyframe_points[-1].co[1]
+            last_strip_fc[key] = (strip, fc)
 
         processed_actions.add(action)
 
@@ -640,16 +697,24 @@ def fix_nla_euler_flips(arm_obj, make_single_user=True):
 
 
 def align_action_to_nla_end(arm_obj, action, slot=None):
-    """Align a newly assigned Action's Euler curves to the end of the armature's NLA tracks."""
-    if not arm_obj or not action or not arm_obj.animation_data or not arm_obj.animation_data.nla_tracks:
+    """Unwrap internal +/-180 deg jumps in action and align it to the end of the armature's NLA tracks."""
+    if not action:
         return 0
+    if slot is None and arm_obj and arm_obj.animation_data and hasattr(arm_obj.animation_data, 'action_slot'):
+        slot = arm_obj.animation_data.action_slot
+
+    # Always unwrap internal -179 -> +179 jumps inside the newly imported/assigned action!
+    shifted = unwrap_action_euler_fcurves(action, slot)
+
+    if not arm_obj or not arm_obj.animation_data or not arm_obj.animation_data.nla_tracks:
+        return shifted
     two_pi = 2.0 * math.pi
     strips = [
         s for track in arm_obj.animation_data.nla_tracks
         for s in track.strips if s.action
     ]
     if not strips:
-        return 0
+        return shifted
     strips.sort(key=lambda s: s.frame_start)
 
     last_val = {}
@@ -662,12 +727,8 @@ def align_action_to_nla_end(arm_obj, action, slot=None):
             last_val[(fc.data_path, fc.array_index)] = fc.keyframe_points[-1].co[1]
 
     if not last_val:
-        return 0
+        return shifted
 
-    if slot is None and hasattr(arm_obj.animation_data, 'action_slot'):
-        slot = arm_obj.animation_data.action_slot
-
-    shifted = 0
     for fc in get_action_fcurves(action, slot):
         if 'rotation_euler' not in fc.data_path or not fc.keyframe_points:
             continue
