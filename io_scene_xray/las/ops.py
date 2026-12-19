@@ -675,6 +675,16 @@ class LASSceneSettings(bpy.types.PropertyGroup):
         description='Set scene frame start/end and FPS to match the applied animation',
         default=True,
     )
+    anim_auto_fix_nla: bpy.props.BoolProperty(
+        name='Auto-Fix 360° NLA Flip',
+        description='Automatically unwrap +/-180 deg Euler jumps on animation import and NLA push so blends take the shortest path',
+        default=True,
+    )
+    anim_nla_single_user: bpy.props.BoolProperty(
+        name='Single-User on Conflict',
+        description='Make a copy of repeated NLA Actions if they need opposite 360 deg shifts at different junctions',
+        default=True,
+    )
     anim_loaded_action_enum: bpy.props.EnumProperty(
         name='Loaded Action',
         description='Switch between actions already imported in this Blender file',
@@ -1333,6 +1343,9 @@ class LAS_OT_apply_animation(bpy.types.Operator):
             self.report({'ERROR'}, f'Cannot apply "{anim_name}": {err}')
             return {'CANCELLED'}
 
+        if settings.anim_auto_fix_nla:
+            anim.align_action_to_nla_end(arm, act)
+
         f0, f1 = act.frame_range
         self.report({'INFO'}, f'Applied "{act.name}" ({int(round(f1 - f0))}f) -> {arm.name}')
         return {'FINISHED'}
@@ -1386,6 +1399,8 @@ class LAS_OT_apply_loaded_action(bpy.types.Operator):
             scene=context.scene,
             set_frame_range=settings.anim_set_frame_range,
         )
+        if settings.anim_auto_fix_nla:
+            anim.align_action_to_nla_end(arm, act)
         self.report({'INFO'}, f'Assigned "{act.name}" -> {arm.name}')
         return {'FINISHED'}
 
@@ -1418,6 +1433,7 @@ class LAS_OT_push_to_nla(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
+        settings = context.scene.las_settings
         arm = anim.find_character_armature(context.active_object)
         if arm is None:
             self.report({'WARNING'}, 'Select a character Armature or its Mesh first')
@@ -1426,7 +1442,39 @@ class LAS_OT_push_to_nla(bpy.types.Operator):
         if strip is None:
             self.report({'WARNING'}, 'No active action on character to push to NLA')
             return {'CANCELLED'}
-        self.report({'INFO'}, f'Pushed "{strip.name}" to NLA (frames {int(strip.frame_start)}-{int(strip.frame_end)})')
+        extra = ''
+        if settings.anim_auto_fix_nla:
+            res = anim.fix_nla_euler_flips(arm, make_single_user=settings.anim_nla_single_user)
+            if res['curves_shifted'] > 0:
+                extra = f' | Fixed {res["curves_shifted"]} curve(s)'
+        self.report({'INFO'}, f'Pushed "{strip.name}" to NLA (frames {int(strip.frame_start)}-{int(strip.frame_end)}){extra}')
+        return {'FINISHED'}
+
+
+class LAS_OT_fix_nla_euler_flips(bpy.types.Operator):
+    bl_idname = 'las.fix_nla_euler_flips'
+    bl_label = 'Fix NLA 360° Flips'
+    bl_description = 'Unwrap +/-180 deg Euler jumps across NLA strips (Blend In / Out) so bones rotate along the shortest path'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = getattr(context, 'active_object', None)
+        arm = anim.find_character_armature(obj) if obj else None
+        if arm is None or not arm.animation_data or not arm.animation_data.nla_tracks:
+            return False
+        return any(len(tr.strips) > 0 for tr in arm.animation_data.nla_tracks)
+
+    def execute(self, context):
+        settings = context.scene.las_settings
+        arm = anim.find_character_armature(context.active_object)
+        if arm is None:
+            return {'CANCELLED'}
+        res = anim.fix_nla_euler_flips(arm, make_single_user=settings.anim_nla_single_user)
+        self.report(
+            {'INFO'},
+            f'Выровнено экшнов: {res["actions"]}, сдвинуто кривых: {res["curves_shifted"]} (копий: {res["copies"]})',
+        )
         return {'FINISHED'}
 
 
@@ -2346,6 +2394,7 @@ classes = (
     LAS_OT_apply_loaded_action,
     LAS_OT_reset_pose,
     LAS_OT_push_to_nla,
+    LAS_OT_fix_nla_euler_flips,
     LAS_OT_toggle_playback,
     LAS_OT_refresh_models,
     LAS_OT_import_gamedata_model,

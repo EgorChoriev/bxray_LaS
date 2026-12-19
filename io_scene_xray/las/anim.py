@@ -1,4 +1,5 @@
 # standart modules
+import math
 import os
 import struct
 
@@ -526,3 +527,155 @@ def push_action_to_nla(arm_obj, scene=None):
         scene.frame_end = max(all_end, 2)
 
     return strip
+
+
+def get_action_fcurves(action, slot=None):
+    """Return F-Curves for an Action using Blender 5.2+ channelbags API (with 4.x fallback)."""
+    if action is None:
+        return []
+    fcurves = []
+    if hasattr(action, 'layers'):
+        for layer in action.layers:
+            for astrip in layer.strips:
+                for cbag in astrip.channelbags:
+                    if slot is None or cbag.slot == slot:
+                        fcurves.extend(cbag.fcurves)
+        return fcurves
+    return list(getattr(action, 'fcurves', ()))
+
+
+def _shift_fcurve_y(fc, shift):
+    for kp in fc.keyframe_points:
+        kp.co[1] += shift
+        kp.handle_left[1] += shift
+        kp.handle_right[1] += shift
+    fc.update()
+
+
+def _copy_action_preserving_slot(strip, orig_action, orig_slot):
+    """Make a Single-User copy of orig_action and rebind strip.action_slot cleanly in Blender 5.2+."""
+    new_act = orig_action.copy()
+    strip.action = new_act
+    new_slot = None
+    if orig_slot is not None and hasattr(strip, 'action_slot') and getattr(new_act, 'slots', None):
+        ident = getattr(orig_slot, 'identifier', None)
+        if ident:
+            for sl in new_act.slots:
+                if sl.identifier == ident:
+                    new_slot = sl
+                    break
+        if new_slot is None and len(new_act.slots) > 0:
+            new_slot = new_act.slots[0]
+        if new_slot is not None:
+            try:
+                strip.action_slot = new_slot
+            except Exception:
+                pass
+    return new_act, new_slot
+
+
+def fix_nla_euler_flips(arm_obj, make_single_user=True):
+    """Unwrap +/-180 deg Euler rotation jumps across chronological NLA strips to prevent 360 deg flips."""
+    if not arm_obj or not arm_obj.animation_data or not arm_obj.animation_data.nla_tracks:
+        return {'actions': 0, 'strips': 0, 'curves_shifted': 0, 'copies': 0}
+
+    two_pi = 2.0 * math.pi
+    strips = [
+        s for track in arm_obj.animation_data.nla_tracks
+        for s in track.strips if s.action
+    ]
+    strips.sort(key=lambda s: s.frame_start)
+
+    last_val = {}
+    processed_actions = set()
+    curves_shifted = 0
+    copies_created = 0
+
+    for strip in strips:
+        action = strip.action
+        slot = getattr(strip, 'action_slot', None)
+        fcurves = get_action_fcurves(action, slot)
+
+        if action in processed_actions:
+            needs_shift = False
+            for fc in fcurves:
+                if 'rotation_euler' not in fc.data_path or not fc.keyframe_points:
+                    continue
+                key = (fc.data_path, fc.array_index)
+                if key in last_val:
+                    diff = fc.keyframe_points[0].co[1] - last_val[key]
+                    if round(diff / two_pi) != 0:
+                        needs_shift = True
+                        break
+            if needs_shift and make_single_user:
+                action, slot = _copy_action_preserving_slot(strip, action, slot)
+                fcurves = get_action_fcurves(action, slot)
+                copies_created += 1
+
+        can_modify = action not in processed_actions
+        for fc in fcurves:
+            if 'rotation_euler' not in fc.data_path or not fc.keyframe_points:
+                continue
+
+            key = (fc.data_path, fc.array_index)
+            start_val = fc.keyframe_points[0].co[1]
+
+            if can_modify and key in last_val:
+                diff = start_val - last_val[key]
+                shift = -round(diff / two_pi) * two_pi
+                if shift != 0.0:
+                    _shift_fcurve_y(fc, shift)
+                    curves_shifted += 1
+
+            last_val[key] = fc.keyframe_points[-1].co[1]
+
+        processed_actions.add(action)
+
+    return {
+        'actions': len(processed_actions),
+        'strips': len(strips),
+        'curves_shifted': curves_shifted,
+        'copies': copies_created,
+    }
+
+
+def align_action_to_nla_end(arm_obj, action, slot=None):
+    """Align a newly assigned Action's Euler curves to the end of the armature's NLA tracks."""
+    if not arm_obj or not action or not arm_obj.animation_data or not arm_obj.animation_data.nla_tracks:
+        return 0
+    two_pi = 2.0 * math.pi
+    strips = [
+        s for track in arm_obj.animation_data.nla_tracks
+        for s in track.strips if s.action
+    ]
+    if not strips:
+        return 0
+    strips.sort(key=lambda s: s.frame_start)
+
+    last_val = {}
+    for strip in strips:
+        s_act = strip.action
+        s_slot = getattr(strip, 'action_slot', None)
+        for fc in get_action_fcurves(s_act, s_slot):
+            if 'rotation_euler' not in fc.data_path or not fc.keyframe_points:
+                continue
+            last_val[(fc.data_path, fc.array_index)] = fc.keyframe_points[-1].co[1]
+
+    if not last_val:
+        return 0
+
+    if slot is None and hasattr(arm_obj.animation_data, 'action_slot'):
+        slot = arm_obj.animation_data.action_slot
+
+    shifted = 0
+    for fc in get_action_fcurves(action, slot):
+        if 'rotation_euler' not in fc.data_path or not fc.keyframe_points:
+            continue
+        key = (fc.data_path, fc.array_index)
+        if key in last_val:
+            diff = fc.keyframe_points[0].co[1] - last_val[key]
+            shift = -round(diff / two_pi) * two_pi
+            if shift != 0.0:
+                _shift_fcurve_y(fc, shift)
+                shifted += 1
+    return shifted

@@ -587,6 +587,12 @@ class LAS_PT_animations(bpy.types.Panel):
             trow.operator(ops.LAS_OT_reset_pose.bl_idname, text='T-Pose', icon='POSE_HLT')
             trow.operator(ops.LAS_OT_push_to_nla.bl_idname, text='To NLA', icon='NLA')
 
+            nla_row = status_box.row(align=True)
+            nla_row.operator(ops.LAS_OT_fix_nla_euler_flips.bl_idname, icon='ORIENTATION_GIMBAL')
+            nla_col = status_box.column(align=True)
+            nla_col.prop(settings, 'anim_auto_fix_nla')
+            nla_col.prop(settings, 'anim_nla_single_user')
+
         src_box = layout.box()
         shead = src_box.row(align=True)
         shead.label(text='Animation File (.omf / .skls)', icon='FILE_MOVIE')
