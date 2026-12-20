@@ -455,11 +455,17 @@ def _build_camera_cull_and_dist_nodes(ng, pos_out, cull_mode_out, fov_deg_out, n
 
 def _build_grass_gn(name, details_mode=False):
     existing = bpy.data.node_groups.get(name)
-    if existing is not None:
+    required_sock = 'Grass Density X' if details_mode else 'Density on Render X'
+    if existing is not None and fx._has_socket(existing, required_sock):
         return existing
 
-    ng = bpy.data.node_groups.new(type='GeometryNodeTree', name=name)
-    ng.is_modifier = True
+    if existing is not None:
+        ng = existing
+        ng.nodes.clear()
+        ng.interface.clear()
+    else:
+        ng = bpy.data.node_groups.new(type='GeometryNodeTree', name=name)
+        ng.is_modifier = True
 
     compat.new_group_socket(ng, 'OUTPUT', 'NodeSocketGeometry', 'Geometry')
     compat.new_group_socket(ng, 'INPUT', 'NodeSocketGeometry', 'Geometry')

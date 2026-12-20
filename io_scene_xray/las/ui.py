@@ -508,12 +508,18 @@ class LAS_PT_grass(bpy.types.Panel):
             lrow.operator(ops.LAS_OT_load_level_details_grass.bl_idname, icon='IMPORT')
             dbox.label(text='Tip: select terrain first for Z-snap & tint', icon='INFO')
 
-        # Active Grass GN Modifier controls (if active object has LAS Grass)
-        gmod = obj.modifiers.get(grass.GRASS_MOD_NAME) if (obj and obj.type == 'MESH') else None
+        # Active Grass GN Modifier controls (active object first, fallback to any grass object in scene!)
+        grass_obj = obj if (obj and obj.type == 'MESH' and obj.modifiers.get(grass.GRASS_MOD_NAME)) else None
+        if grass_obj is None:
+            grass_obj = next(
+                (o for o in context.scene.objects if o.type == 'MESH' and o.modifiers.get(grass.GRASS_MOD_NAME)),
+                None,
+            )
+        gmod = grass_obj.modifiers.get(grass.GRASS_MOD_NAME) if grass_obj is not None else None
         if gmod is not None and gmod.node_group is not None:
             gbox = layout.box()
             ghead = gbox.row(align=True)
-            ghead.label(text=f'Active: {obj.name}', icon='MOD_PARTICLES')
+            ghead.label(text=f'Active: {grass_obj.name}', icon='MOD_PARTICLES')
             ghead.prop(gmod, 'show_viewport', text='')
             ghead.prop(gmod, 'show_render', text='')
 
