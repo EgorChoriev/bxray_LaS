@@ -10,6 +10,7 @@ from . import anim
 from . import assets
 from . import fog
 from . import fx
+from . import grass
 from . import ik_rig
 from . import hud_hands
 from . import ops
@@ -451,6 +452,96 @@ class LAS_PT_particles(bpy.types.Panel):
                     if item.socket_type in ('NodeSocketGeometry', 'NodeSocketMaterial'):
                         continue
                     fx.draw_gn_input(mcol, pmod, item.identifier, item.name)
+
+
+# ==============================================================================
+# 3c. Grass System (Optimized GN + Vertex Mask + level.details + Single .dm Tuft)
+# ==============================================================================
+
+class LAS_PT_grass(bpy.types.Panel):
+    bl_label = 'Grass'
+    bl_idname = 'LAS_PT_grass'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = LAS_TAB_CATEGORY
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        settings = context.scene.las_settings
+        obj = context.active_object
+
+        # Mode switch: Vertex Mask vs X-Ray level.details
+        mrow = layout.row(align=True)
+        mrow.prop(settings, 'grass_mode', expand=True)
+
+        if settings.grass_mode == 'VERTEX_MASK':
+            mbox = layout.box()
+            mbox.label(text='Vertex Group Mask Scatter', icon='BRUSH_DATA')
+            mbox.prop(settings, 'grass_collection', text='Tufts')
+            arow = mbox.row()
+            arow.scale_y = 1.2
+            arow.operator(ops.LAS_OT_setup_grass_mask.bl_idname, icon='OUTLINER_OB_CURVES')
+
+            # Vertex Group Mask creation & painting tools
+            prow = mbox.row(align=True)
+            is_painting = bool(obj and obj.type == 'MESH' and obj.mode == 'WEIGHT_PAINT')
+            prow.operator(
+                ops.LAS_OT_paint_grass_mask.bl_idname,
+                text='Exit Paint' if is_painting else 'Paint Mask',
+                icon='WPAINT_HLT',
+                depress=is_painting,
+            )
+            f1 = prow.operator(ops.LAS_OT_fill_grass_mask.bl_idname, text='100%')
+            f1.weight = 1.0
+            f0 = prow.operator(ops.LAS_OT_fill_grass_mask.bl_idname, text='0%')
+            f0.weight = 0.0
+        else:
+            dbox = layout.box()
+            dhead = dbox.row(align=True)
+            dhead.label(text='X-Ray level.details Scatter', icon='WORLD')
+            dhead.operator(ops.LAS_OT_refresh_grass_lists.bl_idname, text='', icon='FILE_REFRESH')
+            dbox.prop(settings, 'grass_details_enum', text='')
+            dbox.prop(settings, 'grass_details_density', slider=True)
+            lrow = dbox.row()
+            lrow.scale_y = 1.2
+            lrow.operator(ops.LAS_OT_load_level_details_grass.bl_idname, icon='IMPORT')
+            dbox.label(text='Tip: select terrain first for Z-snap & tint', icon='INFO')
+
+        # Active Grass GN Modifier controls (if active object has LAS Grass)
+        gmod = obj.modifiers.get(grass.GRASS_MOD_NAME) if (obj and obj.type == 'MESH') else None
+        if gmod is not None and gmod.node_group is not None:
+            gbox = layout.box()
+            ghead = gbox.row(align=True)
+            ghead.label(text=f'Active: {obj.name}', icon='MOD_PARTICLES')
+            ghead.prop(gmod, 'show_viewport', text='')
+            ghead.prop(gmod, 'show_render', text='')
+
+            gcol = gbox.column(align=True)
+            for item in gmod.node_group.interface.items_tree:
+                if item.item_type != 'SOCKET' or item.in_out != 'INPUT':
+                    continue
+                if item.socket_type == 'NodeSocketGeometry':
+                    continue
+                fx.draw_gn_input(gcol, gmod, item.identifier, item.name)
+
+        # Global Grass Shader Performance & Look (Shadow Distance Cutoff + Terrain Tint)
+        sbox = layout.box()
+        sbox.label(text='Grass Shader & Optimization', icon='SHADING_RENDERED')
+        scol = sbox.column(align=True)
+        scol.prop(settings, 'grass_shadow_distance', slider=True)
+        scol.prop(settings, 'grass_terrain_tint', slider=True)
+        scol.prop(settings, 'grass_translucent', slider=True)
+
+        # Single Game Grass Tuft Importer (.dm)
+        tbox = layout.box()
+        thead = tbox.row(align=True)
+        thead.label(text='Import Single Grass Tuft (.dm)', icon='IMPORT')
+        thead.operator(ops.LAS_OT_refresh_grass_lists.bl_idname, text='', icon='FILE_REFRESH')
+        tbox.prop(settings, 'grass_dm_enum', text='')
+        trow = tbox.row(align=True)
+        trow.operator(ops.LAS_OT_import_grass_tuft.bl_idname, text='Import Tuft', icon='IMPORT')
+        trow.operator(ops.LAS_OT_apply_grass_shader.bl_idname, text='Apply Shader', icon='MATERIAL')
 
 
 # ==============================================================================
@@ -941,6 +1032,7 @@ classes = (
     LAS_PT_skybox,
     LAS_PT_fog,
     LAS_PT_particles,
+    LAS_PT_grass,
     LAS_PT_optimizer,
     LAS_PT_shading,
     LAS_PT_animations,

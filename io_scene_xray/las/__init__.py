@@ -6,6 +6,7 @@ from . import anim
 from . import weather
 from . import assets
 from . import fx
+from . import grass
 from . import ik_rig
 from . import hud_hands
 from . import optimizer

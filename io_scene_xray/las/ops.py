@@ -10,6 +10,7 @@ from . import anim
 from . import assets
 from . import fog
 from . import fx
+from . import grass
 from . import ik_rig
 from . import hud_hands
 from . import optimizer
@@ -33,6 +34,8 @@ _MODEL_ENUM_CACHE = []
 _LOADED_ACT_ENUM_CACHE = []
 _PFX_ENUM_CACHE = []
 _HUD_HANDS_ENUM_CACHE = []
+_GRASS_DM_ENUM_CACHE = []
+_GRASS_DETAILS_ENUM_CACHE = []
 _UPDATING_WEATHER = False
 
 
@@ -298,6 +301,44 @@ def _get_hud_hands_enum_items(self, context):
         items.append(('__NONE__', 'No HUD hands found in gamedata/meshes', '', 'INFO', 0))
     _HUD_HANDS_ENUM_CACHE = items
     return _HUD_HANDS_ENUM_CACHE
+
+
+def _get_grass_dm_enum_items(self, context):
+    global _GRASS_DM_ENUM_CACHE
+    entries = grass.scan_dm_files(
+        force_refresh=False,
+        include_all_gamedatas=_is_all_gamedatas_scope(self),
+    )
+    items = []
+    for idx, (full_path, disp, rel) in enumerate(entries):
+        items.append((full_path, disp, rel, 'OUTLINER_OB_CURVES', idx))
+    if not items:
+        items.append(('__NONE__', 'No .dm grass tufts found', '', 'INFO', 0))
+    _GRASS_DM_ENUM_CACHE = items
+    return _GRASS_DM_ENUM_CACHE
+
+
+def _get_level_details_enum_items(self, context):
+    global _GRASS_DETAILS_ENUM_CACHE
+    entries = grass.scan_level_details_files(
+        force_refresh=False,
+        include_all_gamedatas=_is_all_gamedatas_scope(self),
+    )
+    items = []
+    for idx, (full_path, disp, sub) in enumerate(entries):
+        items.append((full_path, disp, sub, 'WORLD', idx))
+    if not items:
+        items.append(('__NONE__', 'No levels/*/level.details found', '', 'INFO', 0))
+    _GRASS_DETAILS_ENUM_CACHE = items
+    return _GRASS_DETAILS_ENUM_CACHE
+
+
+def _on_grass_shader_param_changed(self, context):
+    grass.update_all_grass_shaders(
+        shadow_dist=self.grass_shadow_distance,
+        terrain_tint=self.grass_terrain_tint,
+        translucent=self.grass_translucent,
+    )
 
 
 # ==============================================================================
@@ -844,6 +885,65 @@ class LASSceneSettings(bpy.types.PropertyGroup):
         default=True,
     )
 
+    # --- Optimized Grass System (Vertex Mask + level.details + Game Shader) ---
+    grass_mode: bpy.props.EnumProperty(
+        name='Grass Mode',
+        default='VERTEX_MASK',
+        items=(
+            ('VERTEX_MASK', 'Vertex Mask', 'Scatter grass on selected terrain/mesh using painted Vertex Group mask'),
+            ('LEVEL_DETAILS', 'level.details', 'Spawn grass using exact game placement & density maps from level.details'),
+        ),
+    )
+    grass_collection: bpy.props.PointerProperty(
+        name='Grass Collection',
+        description='Collection containing grass tuft meshes to scatter (leave empty to use imported tufts)',
+        type=bpy.types.Collection,
+    )
+    grass_dm_enum: bpy.props.EnumProperty(
+        name='Grass Tuft (.dm)',
+        description='Standalone S.T.A.L.K.E.R. .dm grass tuft from gamedata/meshes',
+        items=_get_grass_dm_enum_items,
+    )
+    grass_details_enum: bpy.props.EnumProperty(
+        name='Level Details',
+        description='Game level.details file from gamedata/levels/<level>/level.details',
+        items=_get_level_details_enum_items,
+    )
+    grass_details_density: bpy.props.FloatProperty(
+        name='Details Density',
+        description='Multiplier for number of grass tufts generated from level.details slots',
+        default=1.0,
+        min=0.1,
+        max=3.0,
+    )
+    grass_shadow_distance: bpy.props.FloatProperty(
+        name='Shadow Distance',
+        description='Disable grass shadow casting beyond this distance from camera (huge render/viewport speedup)',
+        default=25.0,
+        min=0.0,
+        max=500.0,
+        subtype='DISTANCE',
+        update=_on_grass_shader_param_changed,
+    )
+    grass_terrain_tint: bpy.props.FloatProperty(
+        name='Terrain Color Tint',
+        description='Blend grass tuft albedo with the terrain color directly underneath it (like X-Ray Engine)',
+        default=0.45,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+        update=_on_grass_shader_param_changed,
+    )
+    grass_translucent: bpy.props.FloatProperty(
+        name='Translucency',
+        description='Sunlit grass translucency intensity',
+        default=0.35,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+        update=_on_grass_shader_param_changed,
+    )
+
     # --- Level Optimizer & Duplicate Material Merger ---
     opt_mat_match_mode: bpy.props.EnumProperty(
         name='Match Mode',
@@ -1191,6 +1291,175 @@ class LAS_OT_sync_particles_to_fog(bpy.types.Operator):
         ok, msg = fx.sync_particles_color_to_fog(context.scene)
         self.report({'INFO'} if ok else {'WARNING'}, msg)
         return {'FINISHED'} if ok else {'CANCELLED'}
+
+
+# ==============================================================================
+# Optimized Grass Operators (Vertex Mask, level.details, Single .dm Tuft)
+# ==============================================================================
+
+class LAS_OT_refresh_grass_lists(bpy.types.Operator):
+    bl_idname = 'las.refresh_grass_lists'
+    bl_label = 'Refresh Grass Lists'
+    bl_description = 'Rescan gamedata for .dm grass tufts and levels/*/level.details files'
+
+    def execute(self, context):
+        scope_all = _is_all_gamedatas_scope(context.scene.las_settings)
+        dms = grass.scan_dm_files(force_refresh=True, include_all_gamedatas=scope_all)
+        dets = grass.scan_level_details_files(force_refresh=True, include_all_gamedatas=scope_all)
+        self.report({'INFO'}, f'Found {len(dms)} .dm tuft(s) and {len(dets)} level.details file(s)')
+        return {'FINISHED'}
+
+
+class LAS_OT_setup_grass_mask(bpy.types.Operator):
+    bl_idname = 'las.setup_grass_mask'
+    bl_label = 'Add / Update Grass on Mesh'
+    bl_description = 'Add optimized LAS Grass Scatter Geometry Nodes to active terrain/mesh with Vertex Group mask & terrain tinting'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        settings = context.scene.las_settings
+        obj = context.active_object
+        if obj is None or obj.type != 'MESH':
+            self.report({'WARNING'}, 'Select a terrain or ground Mesh object first')
+            return {'CANCELLED'}
+        try:
+            mod, terr_img = grass.setup_grass_on_terrain(obj, grass_collection=settings.grass_collection)
+        except Exception as err:
+            self.report({'ERROR'}, str(err))
+            return {'CANCELLED'}
+        tex_info = f' (tint: {terr_img.name})' if terr_img else ''
+        self.report({'INFO'}, f'Applied {mod.name} to {obj.name}{tex_info}')
+        return {'FINISHED'}
+
+
+class LAS_OT_paint_grass_mask(bpy.types.Operator):
+    bl_idname = 'las.paint_grass_mask'
+    bl_label = 'Paint Grass Mask'
+    bl_description = 'Create/select LAS_Grass_Mask vertex group and toggle Weight Paint mode on active mesh'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        obj = context.active_object
+        if obj is None or obj.type != 'MESH':
+            self.report({'WARNING'}, 'Select a Mesh object first')
+            return {'CANCELLED'}
+        grass.ensure_grass_vertex_group(obj, vg_name=grass.GRASS_MASK_VG_NAME, default_weight=0.0)
+        if obj.mode == 'WEIGHT_PAINT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+            self.report({'INFO'}, 'Exited Weight Paint mode')
+        else:
+            bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+            self.report({'INFO'}, f'Painting vertex group "{grass.GRASS_MASK_VG_NAME}" on {obj.name}')
+        return {'FINISHED'}
+
+
+class LAS_OT_fill_grass_mask(bpy.types.Operator):
+    bl_idname = 'las.fill_grass_mask'
+    bl_label = 'Fill / Clear Grass Mask'
+    bl_description = 'Fill LAS_Grass_Mask vertex group with 100% or clear it to 0%'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    weight: bpy.props.FloatProperty(default=1.0, min=0.0, max=1.0)
+
+    def execute(self, context):
+        obj = context.active_object
+        if obj is None or obj.type != 'MESH':
+            self.report({'WARNING'}, 'Select a Mesh object first')
+            return {'CANCELLED'}
+        prev_mode = obj.mode
+        if prev_mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        grass.fill_grass_vertex_group(obj, weight=self.weight)
+        if prev_mode == 'WEIGHT_PAINT':
+            bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+        pct = int(round(self.weight * 100))
+        self.report({'INFO'}, f'Set "{grass.GRASS_MASK_VG_NAME}" to {pct}% on {obj.name}')
+        return {'FINISHED'}
+
+
+class LAS_OT_import_grass_tuft(bpy.types.Operator):
+    bl_idname = 'las.import_grass_tuft'
+    bl_label = 'Import Grass Tuft (.dm)'
+    bl_description = 'Import a single S.T.A.L.K.E.R. .dm grass tuft with optimized game-accurate LAS Grass Shader'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        settings = context.scene.las_settings
+        path = settings.grass_dm_enum
+        if not path or path == '__NONE__' or not os.path.isfile(path):
+            self.report({'WARNING'}, 'No .dm grass tuft selected')
+            return {'CANCELLED'}
+        try:
+            tuft = grass.import_single_grass_tuft(
+                path,
+                place_at_cursor=True,
+                shadow_dist=settings.grass_shadow_distance,
+                terrain_tint=settings.grass_terrain_tint,
+            )
+        except Exception as err:
+            self.report({'ERROR'}, f'Grass tuft import failed: {err}')
+            return {'CANCELLED'}
+        self.report({'INFO'}, f'Imported grass tuft: {tuft.name if tuft else os.path.basename(path)} (LAS Grass Shader)')
+        return {'FINISHED'}
+
+
+class LAS_OT_apply_grass_shader(bpy.types.Operator):
+    bl_idname = 'las.apply_grass_shader'
+    bl_label = 'Apply Grass Shader to Selected'
+    bl_description = 'Convert selected grass/tuft mesh materials to optimized LAS Grass Shader (terrain tint + shadow distance)'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        settings = context.scene.las_settings
+        objs = [o for o in context.selected_objects if o.type == 'MESH' and o.data]
+        if not objs and context.active_object and context.active_object.type == 'MESH':
+            objs = [context.active_object]
+        if not objs:
+            self.report({'WARNING'}, 'Select one or more grass Mesh objects first')
+            return {'CANCELLED'}
+        cnt = 0
+        seen = set()
+        for o in objs:
+            for mat in o.data.materials:
+                if mat is not None and mat.name not in seen:
+                    seen.add(mat.name)
+                    grass.apply_grass_shader(
+                        mat,
+                        shadow_dist=settings.grass_shadow_distance,
+                        terrain_tint=settings.grass_terrain_tint,
+                    )
+                    cnt += 1
+        self.report({'INFO'}, f'Applied LAS Grass Shader to {cnt} material(s)')
+        return {'FINISHED'}
+
+
+class LAS_OT_load_level_details_grass(bpy.types.Operator):
+    bl_idname = 'las.load_level_details_grass'
+    bl_label = 'Load Grass from level.details'
+    bl_description = 'Import grass tufts and exact game placement/density maps from level.details (select terrain first for exact Z snap & terrain tinting)'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        settings = context.scene.las_settings
+        path = settings.grass_details_enum
+        if not path or path == '__NONE__' or not os.path.isfile(path):
+            self.report({'WARNING'}, 'No level.details selected. Check gamedata/levels.')
+            return {'CANCELLED'}
+        terrain_obj = context.active_object if (context.active_object and context.active_object.type == 'MESH' and not context.active_object.get('las_fx_type')) else None
+        try:
+            pts_obj, grass_col, n_tufts, n_pts = grass.build_grass_from_level_details(
+                context.scene,
+                path,
+                terrain_obj=terrain_obj,
+                density_scale=settings.grass_details_density,
+                shadow_dist=settings.grass_shadow_distance,
+                terrain_tint=settings.grass_terrain_tint,
+            )
+        except Exception as err:
+            self.report({'ERROR'}, f'level.details grass load failed: {err}')
+            return {'CANCELLED'}
+        self.report({'INFO'}, f'Loaded {n_tufts} tuft species, {n_pts} grass points -> {pts_obj.name}')
+        return {'FINISHED'}
 
 
 class LAS_OT_setup_stalker_camera(bpy.types.Operator):
@@ -2384,6 +2653,13 @@ classes = (
     LAS_OT_setup_fog,
     LAS_OT_spawn_particles,
     LAS_OT_sync_particles_to_fog,
+    LAS_OT_refresh_grass_lists,
+    LAS_OT_setup_grass_mask,
+    LAS_OT_paint_grass_mask,
+    LAS_OT_fill_grass_mask,
+    LAS_OT_import_grass_tuft,
+    LAS_OT_apply_grass_shader,
+    LAS_OT_load_level_details_grass,
     LAS_OT_setup_stalker_camera,
     LAS_OT_convert_foliage_leaf_shading,
     LAS_OT_convert_water_shading,

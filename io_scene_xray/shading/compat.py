@@ -44,7 +44,7 @@ def new_group_socket(
         elif socket_type == 'NodeSocketFloatAngle':
             actual_type = 'NodeSocketFloat'
             subtype = 'ANGLE'
-        elif socket_type == 'NodeSocketImage':
+        elif socket_type == 'NodeSocketImage' and getattr(tree, 'bl_idname', '') == 'ShaderNodeTree':
             # ShaderNodeTree in Blender 4.x/5.x does not support NodeSocketImage;
             # Advanced Shading uses it strictly as visual section header labels.
             actual_type = 'NodeSocketFloat'
