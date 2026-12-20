@@ -35,6 +35,7 @@ SOCK_ROOT_AO = 'Root AO'
 
 _DM_CACHE = None
 _DETAILS_CACHE = None
+_DETAILS_TUFTS_CACHE = {}
 
 
 # ==============================================================================
@@ -860,6 +861,89 @@ def scan_level_details_files(force_refresh=False, include_all_gamedatas=False):
     entries.sort(key=lambda x: x[1].lower())
     _DETAILS_CACHE = (sig, entries)
     return entries
+
+
+def scan_level_details_tufts(details_filepath, force_refresh=False):
+    """Scan grass tuft meshes inside a level.details file -> [(mesh_id, label, tex_name), ...]."""
+    if not details_filepath or not os.path.isfile(details_filepath):
+        return []
+    abs_path = os.path.abspath(details_filepath)
+    mtime = int(os.path.getmtime(abs_path))
+    cached = _DETAILS_TUFTS_CACHE.get(abs_path)
+    if not force_refresh and cached and cached[0] == mtime:
+        return cached[1]
+
+    tufts = []
+    try:
+        cr = rw.utils.get_file_reader(abs_path, chunked=True)
+        meshes_chunk = None
+        for cid, cdata in cr:
+            if cid == formats.details.fmt.Chunks.MESHES:
+                meshes_chunk = cdata
+                break
+        if meshes_chunk is not None:
+            for mesh_id, mdata in rw.read.ChunkedReader(meshes_chunk):
+                pr = rw.read.PackedReader(mdata)
+                _sh = pr.gets()
+                tex = pr.gets()
+                _flags, min_s, max_s, v_cnt, _i_cnt = pr.getf('<I2f2I')
+                tex_short = os.path.basename(tex.replace('\\', '/')) if tex else 'grass'
+                label = f'Grass #{mesh_id:02d} ({tex_short}, {v_cnt}v)'
+                tufts.append((int(mesh_id), label, tex))
+    except Exception:
+        pass
+
+    _DETAILS_TUFTS_CACHE[abs_path] = (mtime, tufts)
+    return tufts
+
+
+@log.with_context(name='import-details')
+def import_single_tuft_from_details(details_filepath, mesh_id=0, place_at_cursor=True, shadow_dist=25.0, terrain_tint=0.45):
+    """Import a single grass tuft mesh by index directly from a level.details file with LAS Grass Shader."""
+    abs_path = os.path.abspath(details_filepath)
+    if not os.path.isfile(abs_path):
+        raise FileNotFoundError(f'level.details not found: {abs_path}')
+
+    cr = rw.utils.get_file_reader(abs_path, chunked=True)
+    meshes_chunk = None
+    for cid, cdata in cr:
+        if cid == formats.details.fmt.Chunks.MESHES:
+            meshes_chunk = cdata
+            break
+    if meshes_chunk is None:
+        raise ValueError(f'No MESHES chunk in {abs_path}')
+
+    level_name = os.path.basename(os.path.dirname(abs_path)) or 'level'
+    imp_ctx = formats.dm.ops.ImportDmContext()
+    imp_ctx.filepath = abs_path
+    color_indices = formats.details.utility.generate_color_indices()
+
+    target_obj = None
+    for mid, mdata in rw.read.ChunkedReader(meshes_chunk):
+        if int(mid) != int(mesh_id):
+            continue
+        pr = rw.read.PackedReader(mdata)
+        mpath = f'{level_name}_grass_{mid:02d}'
+        target_obj = formats.dm.imp.import_(
+            mpath,
+            imp_ctx,
+            pr,
+            mode='DETAILS',
+            detail_index=mid,
+            detail_colors=color_indices,
+        )
+        break
+
+    if target_obj is None:
+        raise KeyError(f'Grass tuft #{mesh_id} not found in {abs_path}')
+
+    if place_at_cursor:
+        target_obj.location = bpy.context.scene.cursor.location.copy()
+    for mat in target_obj.data.materials:
+        if mat is not None:
+            apply_grass_shader(mat, shadow_dist=shadow_dist, terrain_tint=terrain_tint)
+    bpy.context.view_layer.objects.active = target_obj
+    return target_obj
 
 
 def import_single_grass_tuft(filepath, place_at_cursor=True, shadow_dist=25.0, terrain_tint=0.45):

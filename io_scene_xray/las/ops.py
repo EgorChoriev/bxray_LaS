@@ -305,15 +305,13 @@ def _get_hud_hands_enum_items(self, context):
 
 def _get_grass_dm_enum_items(self, context):
     global _GRASS_DM_ENUM_CACHE
-    entries = grass.scan_dm_files(
-        force_refresh=False,
-        include_all_gamedatas=_is_all_gamedatas_scope(self),
-    )
+    det_path = getattr(self, 'grass_details_enum', '__NONE__')
+    tufts = grass.scan_level_details_tufts(det_path) if (det_path and det_path != '__NONE__') else []
     items = []
-    for idx, (full_path, disp, rel) in enumerate(entries):
-        items.append((full_path, disp, rel, 'OUTLINER_OB_CURVES', idx))
+    for idx, (mid, label, tex) in enumerate(tufts):
+        items.append((str(mid), label, tex or label, 'OUTLINER_OB_CURVES', idx))
     if not items:
-        items.append(('__NONE__', 'No .dm grass tufts found', '', 'INFO', 0))
+        items.append(('__NONE__', 'Select a level.details first', '', 'INFO', 0))
     _GRASS_DM_ENUM_CACHE = items
     return _GRASS_DM_ENUM_CACHE
 
@@ -1379,19 +1377,24 @@ class LAS_OT_fill_grass_mask(bpy.types.Operator):
 
 class LAS_OT_import_grass_tuft(bpy.types.Operator):
     bl_idname = 'las.import_grass_tuft'
-    bl_label = 'Import Grass Tuft (.dm)'
-    bl_description = 'Import a single S.T.A.L.K.E.R. .dm grass tuft with optimized game-accurate LAS Grass Shader'
+    bl_label = 'Import Grass Tuft'
+    bl_description = 'Import the selected grass tuft directly from level.details with optimized game-accurate LAS Grass Shader'
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         settings = context.scene.las_settings
-        path = settings.grass_dm_enum
-        if not path or path == '__NONE__' or not os.path.isfile(path):
-            self.report({'WARNING'}, 'No .dm grass tuft selected')
+        det_path = settings.grass_details_enum
+        tuft_id = settings.grass_dm_enum
+        if not det_path or det_path == '__NONE__' or not os.path.isfile(det_path):
+            self.report({'WARNING'}, 'No level.details found in gamedata/levels')
+            return {'CANCELLED'}
+        if not tuft_id or tuft_id == '__NONE__':
+            self.report({'WARNING'}, 'No grass tuft selected')
             return {'CANCELLED'}
         try:
-            tuft = grass.import_single_grass_tuft(
-                path,
+            tuft = grass.import_single_tuft_from_details(
+                det_path,
+                mesh_id=int(tuft_id),
                 place_at_cursor=True,
                 shadow_dist=settings.grass_shadow_distance,
                 terrain_tint=settings.grass_terrain_tint,
@@ -1399,7 +1402,7 @@ class LAS_OT_import_grass_tuft(bpy.types.Operator):
         except Exception as err:
             self.report({'ERROR'}, f'Grass tuft import failed: {err}')
             return {'CANCELLED'}
-        self.report({'INFO'}, f'Imported grass tuft: {tuft.name if tuft else os.path.basename(path)} (LAS Grass Shader)')
+        self.report({'INFO'}, f'Imported grass tuft: {tuft.name} (LAS Grass Shader)')
         return {'FINISHED'}
 
 
