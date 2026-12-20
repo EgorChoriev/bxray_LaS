@@ -464,9 +464,12 @@ def _build_grass_gn(name, details_mode=False):
     compat.new_group_socket(ng, 'OUTPUT', 'NodeSocketGeometry', 'Geometry')
     compat.new_group_socket(ng, 'INPUT', 'NodeSocketGeometry', 'Geometry')
     if not details_mode:
-        compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Render Density', default_value=6.0, min_value=0.0, max_value=100.0)
+        compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Grass Density', default_value=4.0, min_value=0.0, max_value=500.0)
+        compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Density on Render X', default_value=3.0, min_value=0.1, max_value=20.0)
         compat.new_group_socket(ng, 'INPUT', 'NodeSocketString', 'Mask Vertex Group', default_value=GRASS_MASK_VG_NAME)
-    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Viewport Density Ratio', default_value=0.25, min_value=0.01, max_value=1.0)
+    else:
+        compat.new_group_socket(ng, 'INPUT', 'NodeSocketInt', 'Grass Density X', default_value=1, min_value=1, max_value=8)
+        compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Viewport Density Ratio', default_value=0.35, min_value=0.01, max_value=1.0)
     compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Far Density Ratio', default_value=0.35, min_value=0.0, max_value=1.0)
     compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Near End', default_value=35.0, min_value=1.0, max_value=500.0)
     compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Far End', default_value=95.0, min_value=1.0, max_value=1000.0)
@@ -489,21 +492,20 @@ def _build_grass_gn(name, details_mode=False):
     is_vp = ng.nodes.new('GeometryNodeIsViewport')
     is_vp.location = (-1320, -240)
 
-    # Viewport density switch: Viewport -> Viewport Density Ratio, Render -> 1.0
-    vp_ratio_sw = ng.nodes.new('GeometryNodeSwitch')
-    vp_ratio_sw.input_type = 'FLOAT'
-    vp_ratio_sw.inputs['False'].default_value = 1.0
-    vp_ratio_sw.location = (-1040, -140)
-    L(is_vp.outputs['Is Viewport'], vp_ratio_sw.inputs['Switch'])
-    L(g_in.outputs['Viewport Density Ratio'], vp_ratio_sw.inputs['True'])
-
     if not details_mode:
-        # Single-pass Distribute Points on Faces (Density = Render Density * vp_ratio * VertexGroup)
+        # Viewport uses Grass Density; Render uses Grass Density * Density on Render X
+        rend_mult_sw = ng.nodes.new('GeometryNodeSwitch')
+        rend_mult_sw.input_type = 'FLOAT'
+        rend_mult_sw.inputs['True'].default_value = 1.0
+        rend_mult_sw.location = (-1040, -140)
+        L(is_vp.outputs['Is Viewport'], rend_mult_sw.inputs['Switch'])
+        L(g_in.outputs['Density on Render X'], rend_mult_sw.inputs['False'])
+
         dens_mul = ng.nodes.new('ShaderNodeMath')
         dens_mul.operation = 'MULTIPLY'
         dens_mul.location = (-780, 120)
-        L(g_in.outputs['Render Density'], dens_mul.inputs[0])
-        L(vp_ratio_sw.outputs['Output'], dens_mul.inputs[1])
+        L(g_in.outputs['Grass Density'], dens_mul.inputs[0])
+        L(rend_mult_sw.outputs['Output'], dens_mul.inputs[1])
 
         vg_attr = ng.nodes.new('GeometryNodeInputNamedAttribute')
         vg_attr.data_type = 'FLOAT'
@@ -523,11 +525,45 @@ def _build_grass_gn(name, details_mode=False):
         L(dens_masked.outputs['Value'], dist_pts.inputs['Density'])
         pts_out = dist_pts.outputs['Points']
     else:
-        # level.details mode: input Geometry is ALREADY exact game grass vertices -> Mesh to Points!
+        # Viewport density switch: Viewport -> Viewport Density Ratio, Render -> 1.0
+        vp_ratio_sw = ng.nodes.new('GeometryNodeSwitch')
+        vp_ratio_sw.input_type = 'FLOAT'
+        vp_ratio_sw.inputs['False'].default_value = 1.0
+        vp_ratio_sw.location = (-1040, -140)
+        L(is_vp.outputs['Is Viewport'], vp_ratio_sw.inputs['Switch'])
+        L(g_in.outputs['Viewport Density Ratio'], vp_ratio_sw.inputs['True'])
+
+        # level.details mode: Mesh to Points + live Grass Density X duplication with subtle XY jitter
         m2p = ng.nodes.new('GeometryNodeMeshToPoints')
-        m2p.location = (-520, 200)
+        m2p.location = (-720, 200)
         L(g_in.outputs['Geometry'], m2p.inputs['Mesh'])
-        pts_out = m2p.outputs['Points']
+
+        dup = ng.nodes.new('GeometryNodeDuplicateElements')
+        dup.domain = 'POINT'
+        dup.location = (-520, 200)
+        L(m2p.outputs['Points'], dup.inputs['Geometry'])
+        L(g_in.outputs['Grass Density X'], dup.inputs['Amount'])
+
+        rv_jit = ng.nodes.new('FunctionNodeRandomValue')
+        rv_jit.data_type = 'FLOAT_VECTOR'
+        fx._set_rv_socket(rv_jit, 'Min', (-0.35, -0.35, 0.0))
+        fx._set_rv_socket(rv_jit, 'Max', (0.35, 0.35, 0.0))
+        fx._set_rv_socket(rv_jit, 'Seed', 88)
+        rv_jit.location = (-520, 420)
+
+        is_dup = ng.nodes.new('FunctionNodeCompare')
+        is_dup.data_type = 'INT'
+        is_dup.operation = 'GREATER_THAN'
+        fx._set_rv_socket(is_dup, 'B', 0)
+        is_dup.location = (-340, 420)
+        L(dup.outputs['Duplicate Index'], fx._get_rv_socket(is_dup, 'A'))
+
+        set_pos = ng.nodes.new('GeometryNodeSetPosition')
+        set_pos.location = (-280, 200)
+        L(dup.outputs['Geometry'], set_pos.inputs['Geometry'])
+        L(is_dup.outputs['Result'], set_pos.inputs['Selection'])
+        L(fx._get_rv_output(rv_jit), set_pos.inputs['Offset'])
+        pts_out = set_pos.outputs['Geometry']
 
     pos_node = ng.nodes.new('GeometryNodeInputPosition')
     pos_node.location = (-1120, -360)
@@ -1029,7 +1065,7 @@ def build_grass_from_level_details(
     density_scale=1.0,
     shadow_dist=25.0,
     terrain_tint=0.45,
-    max_points=120000,
+    max_points=350000,
 ):
     """Parse X-Ray level.details via NumPy, import grass tufts with LAS Grass Shader, and create optimized GN scatter."""
     abs_path = os.path.abspath(details_filepath)

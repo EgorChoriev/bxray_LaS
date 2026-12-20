@@ -912,7 +912,7 @@ class LASSceneSettings(bpy.types.PropertyGroup):
         description='Multiplier for number of grass tufts generated from level.details slots',
         default=1.0,
         min=0.1,
-        max=3.0,
+        max=10.0,
     )
     grass_shadow_distance: bpy.props.FloatProperty(
         name='Shadow Distance',
