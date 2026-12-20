@@ -897,6 +897,33 @@ def scan_level_details_tufts(details_filepath, force_refresh=False):
     return tufts
 
 
+def _resolve_details_texture_image(details_filepath, tex_name):
+    """Find and load a level.details grass texture (e.g. build_details.dds next to level.details or in textures/)."""
+    if not tex_name:
+        return None
+    rel = tex_name.strip().replace('\\', os.sep).replace('/', os.sep)
+    base_no_ext = os.path.splitext(rel)[0]
+    level_dir = os.path.dirname(os.path.abspath(details_filepath))
+
+    search_dirs = [level_dir]
+    try:
+        search_dirs.extend(utils.ie.get_all_tex_dirs())
+    except Exception:
+        pass
+
+    for sdir in search_dirs:
+        if not sdir or not os.path.isdir(sdir):
+            continue
+        for ext in ('.dds', '.tga', '.png'):
+            cand = os.path.join(sdir, base_no_ext + ext)
+            if os.path.isfile(cand):
+                img = bpy.data.images.load(cand, check_existing=True)
+                compat.set_colorspace(img, 'sRGB')
+                compat.set_alpha_mode(img, 'STRAIGHT')
+                return img
+    return None
+
+
 @log.with_context(name='import-details')
 def import_single_tuft_from_details(details_filepath, mesh_id=0, place_at_cursor=True, shadow_dist=25.0, terrain_tint=0.45):
     """Import a single grass tuft mesh by index directly from a level.details file with LAS Grass Shader."""
@@ -916,12 +943,17 @@ def import_single_tuft_from_details(details_filepath, mesh_id=0, place_at_cursor
     level_name = os.path.basename(os.path.dirname(abs_path)) or 'level'
     imp_ctx = formats.dm.ops.ImportDmContext()
     imp_ctx.filepath = abs_path
+    imp_ctx.level_name = level_name
     color_indices = formats.details.utility.generate_color_indices()
 
     target_obj = None
+    tex_name = ''
     for mid, mdata in rw.read.ChunkedReader(meshes_chunk):
         if int(mid) != int(mesh_id):
             continue
+        pr_peek = rw.read.PackedReader(mdata)
+        _sh = pr_peek.gets()
+        tex_name = pr_peek.gets()
         pr = rw.read.PackedReader(mdata)
         mpath = f'{level_name}_grass_{mid:02d}'
         target_obj = formats.dm.imp.import_(
@@ -937,11 +969,12 @@ def import_single_tuft_from_details(details_filepath, mesh_id=0, place_at_cursor
     if target_obj is None:
         raise KeyError(f'Grass tuft #{mesh_id} not found in {abs_path}')
 
+    resolved_img = _resolve_details_texture_image(abs_path, tex_name)
     if place_at_cursor:
         target_obj.location = bpy.context.scene.cursor.location.copy()
     for mat in target_obj.data.materials:
         if mat is not None:
-            apply_grass_shader(mat, shadow_dist=shadow_dist, terrain_tint=terrain_tint)
+            apply_grass_shader(mat, diffuse_img=resolved_img, shadow_dist=shadow_dist, terrain_tint=terrain_tint)
     bpy.context.view_layer.objects.active = target_obj
     return target_obj
 
@@ -1034,9 +1067,15 @@ def build_grass_from_level_details(
 
     imp_ctx = formats.dm.ops.ImportDmContext()
     imp_ctx.filepath = abs_path
+    imp_ctx.level_name = level_name
     color_indices = formats.details.utility.generate_color_indices()
     imported_tufts = []
     for mesh_id, mdata in rw.read.ChunkedReader(meshes_chunk):
+        pr_peek = rw.read.PackedReader(mdata)
+        _sh = pr_peek.gets()
+        tex_name = pr_peek.gets()
+        resolved_img = _resolve_details_texture_image(abs_path, tex_name)
+
         pr = rw.read.PackedReader(mdata)
         mpath = f'{abs_path} mesh_{mesh_id:02d}'
         obj = formats.dm.imp.import_(
@@ -1053,7 +1092,7 @@ def build_grass_from_level_details(
         grass_col.objects.link(obj)
         for mat in obj.data.materials:
             if mat is not None:
-                apply_grass_shader(mat, shadow_dist=shadow_dist, terrain_tint=terrain_tint)
+                apply_grass_shader(mat, diffuse_img=resolved_img, shadow_dist=shadow_dist, terrain_tint=terrain_tint)
         imported_tufts.append(obj)
 
     # Hide the source tufts collection from viewport/render (GN Collection Info still instances them!)
