@@ -1,7 +1,7 @@
 bl_info = {
     'name': 'bxray_LaS',
     'author': 'Vakhurin Sergey (igel), Pavel_Blend, Viktoria Danchenko, theysani, EgorChoriev',
-    'version': (2, 51, 4),
+    'version': (2, 52, 0),
     'blender': (2, 80, 0),
     'category': 'Import-Export',
     'location': 'File > Import/Export',

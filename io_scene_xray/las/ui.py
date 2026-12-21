@@ -496,17 +496,19 @@ class LAS_PT_grass(bpy.types.Panel):
             f1.weight = 1.0
             f0 = prow.operator(ops.LAS_OT_fill_grass_mask.bl_idname, text='0%')
             f0.weight = 0.0
+            mbox.operator(ops.LAS_OT_auto_mask_grass_terrain.bl_idname, icon='MOD_MASK')
         else:
             dbox = layout.box()
             dhead = dbox.row(align=True)
             dhead.label(text='X-Ray level.details Scatter', icon='WORLD')
             dhead.operator(ops.LAS_OT_refresh_grass_lists.bl_idname, text='', icon='FILE_REFRESH')
             dbox.prop(settings, 'grass_details_enum', text='')
+            dbox.prop(settings, 'grass_collection', text='Custom Tufts')
             dbox.prop(settings, 'grass_details_density', slider=True)
             lrow = dbox.row()
             lrow.scale_y = 1.2
             lrow.operator(ops.LAS_OT_load_level_details_grass.bl_idname, icon='IMPORT')
-            dbox.label(text='Tip: select terrain first for Z-snap & tint', icon='INFO')
+            dbox.label(text='Auto-detects terrain for Z-snap & color tint', icon='INFO')
 
         # Active Grass GN Modifier controls (active object first, fallback to any grass object in scene!)
         grass_obj = obj if (obj and obj.type == 'MESH' and obj.modifiers.get(grass.GRASS_MOD_NAME)) else None
@@ -536,8 +538,11 @@ class LAS_PT_grass(bpy.types.Panel):
         sbox.label(text='Grass Shader & Optimization', icon='SHADING_RENDERED')
         scol = sbox.column(align=True)
         scol.prop(settings, 'grass_shadow_distance', slider=True)
+        scol.prop(settings, 'grass_shadow_opacity', slider=True)
         scol.prop(settings, 'grass_terrain_tint', slider=True)
         scol.prop(settings, 'grass_translucent', slider=True)
+        scol.prop(settings, 'grass_ambient_lift', slider=True)
+        sbox.operator(ops.LAS_OT_apply_grass_shader.bl_idname, text='Apply Shader to Custom Grass', icon='MATERIAL')
 
         # Single Game Grass Tuft Importer (from level.details)
         tbox = layout.box()

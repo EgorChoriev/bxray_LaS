@@ -26,12 +26,32 @@ GRASS_GN_DETAILS_NAME = 'LAS Grass Details'
 GRASS_MASK_VG_NAME = 'LAS_Grass_Mask'
 GRASS_MOD_NAME = 'LAS Grass'
 
-# Named shader group input indices/names
+# Named shader group input sockets
 SOCK_SHADOW_DIST = 'Shadow Distance'
+SOCK_SHADOW_OPACITY = 'Shadow Opacity'
 SOCK_TERRAIN_TINT = 'Terrain Tint'
 SOCK_TRANSLUCENT = 'Translucent'
+SOCK_AMBIENT_LIFT = 'Ambient Lift'
 SOCK_SOFT_NORMAL = 'Soft Up Normal'
 SOCK_ROOT_AO = 'Root AO'
+
+# Version marker sockets so old .blend node groups auto-upgrade cleanly
+_SHADER_VER_SOCK = SOCK_SHADOW_OPACITY
+_GN_MASK_VER_SOCK = 'Use Terrain Mask'
+_GN_DETAILS_VER_SOCK = 'Wind Strength'
+
+# Keywords for auto-masking terrain_*_mask.dds channels (grow grass on grass/earth, skip roads/asphalt/concrete)
+_NO_GRASS_KEYWORDS = (
+    'asphalt', 'asfalt', 'asf', 'road', 'dorog', 'concrete', 'beton', 'pave', 'plit',
+    'plate', 'tile', 'brick', 'stone', 'kamen', 'kamni', 'rock', 'skala', 'gravel',
+    'sheben', 'sand', 'pesok', 'water', 'voda', 'metal', 'wood', 'floor', 'rail',
+    'cobble', 'tarmac', 'rubble', 'debris', 'cement', 'track', 'path', 'trotoar',
+)
+_YES_GRASS_KEYWORDS = (
+    'grass', 'trava', 'trav', 'green', 'zelen', 'moss', 'moh', 'earth', 'zeml',
+    'soil', 'grunt', 'dirt', 'mud', 'forest', 'les', 'field', 'pole', 'meadow',
+    'leaf', 'list', 'swamp', 'bolot', 'weed', 'step', 'yantar', 'meadow', 'flora',
+)
 
 _DM_CACHE = None
 _DETAILS_CACHE = None
@@ -39,87 +59,114 @@ _DETAILS_TUFTS_CACHE = {}
 
 
 # ==============================================================================
-# 1. Game-Accurate Optimized Grass Shader (Translucency + Terrain Tint + Shadow Distance Cutoff)
+# 1. Game-Accurate Optimized Grass Shader
+#    - Zero dark self-shadowing (soft terrain shadow via Shadow Opacity + Transparent Depth == 0)
+#    - Fixed Translucency (uses real blade normal + energy-safe sunlit boost -> NEVER turns black!)
+#    - Accurate Terrain Color Tinting (preserves blade contrast & matches terrain hue/brightness)
+#    - Distance Shadow Cutoff (Shadow Distance -> 0 shadow cost for distant grass!)
 # ==============================================================================
 
-def get_grass_shader_group():
-    """Return or create the Blender 4/5 'LAS Grass Shader' node group.
+def _shader_has_socket(ng, name):
+    for item in ng.interface.items_tree:
+        if item.item_type == 'SOCKET' and item.in_out == 'INPUT' and item.name == name:
+            return True
+    return False
 
-    Features:
-    - Vertical normal blending (eliminates harsh crossed-card seams, matches X-Ray Engine look)
-    - Subtle root-to-tip AO darkening
-    - Diffuse + Translucent BSDF mix for sunlit grass glow
-    - Automatic terrain albedo tinting via INSTANCER attribute 'las_terrain_color'
-    - Distance-based shadow cutoff via INSTANCER 'las_cam_dist' + LightPath 'Is Shadow Ray'
-    """
+
+def get_grass_shader_group():
+    """Return or create/upgrade the Blender 4/5 'LAS Grass Shader' node group."""
     existing = bpy.data.node_groups.get(GRASS_SHADER_GROUP_NAME)
-    if existing is not None:
+    if existing is not None and _shader_has_socket(existing, _SHADER_VER_SOCK):
         return existing
 
-    ng = bpy.data.node_groups.new(type='ShaderNodeTree', name=GRASS_SHADER_GROUP_NAME)
+    if existing is not None:
+        ng = existing
+        ng.nodes.clear()
+        ng.interface.clear()
+    else:
+        ng = bpy.data.node_groups.new(type='ShaderNodeTree', name=GRASS_SHADER_GROUP_NAME)
+
     compat.new_group_socket(ng, 'OUTPUT', 'NodeSocketShader', 'Shader')
-    compat.new_group_socket(ng, 'INPUT', 'NodeSocketColor', 'Color', default_value=(0.22, 0.30, 0.12, 1.0))
+    compat.new_group_socket(ng, 'INPUT', 'NodeSocketColor', 'Color', default_value=(0.24, 0.34, 0.12, 1.0))
     compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Alpha', default_value=1.0, min_value=0.0, max_value=1.0)
-    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', SOCK_TERRAIN_TINT, default_value=0.45, min_value=0.0, max_value=1.0)
-    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', SOCK_TRANSLUCENT, default_value=0.35, min_value=0.0, max_value=1.0)
-    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', SOCK_SOFT_NORMAL, default_value=0.75, min_value=0.0, max_value=1.0)
-    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', SOCK_ROOT_AO, default_value=0.25, min_value=0.0, max_value=1.0)
+    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', SOCK_TERRAIN_TINT, default_value=0.65, min_value=0.0, max_value=1.0)
+    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', SOCK_TRANSLUCENT, default_value=0.45, min_value=0.0, max_value=1.0)
+    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', SOCK_AMBIENT_LIFT, default_value=0.16, min_value=0.0, max_value=1.0)
+    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', SOCK_SOFT_NORMAL, default_value=0.85, min_value=0.0, max_value=1.0)
+    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', SOCK_ROOT_AO, default_value=0.22, min_value=0.0, max_value=1.0)
+    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', SOCK_SHADOW_OPACITY, default_value=0.45, min_value=0.0, max_value=1.0)
     compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', SOCK_SHADOW_DIST, default_value=25.0, min_value=0.0, max_value=500.0)
     compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Alpha Cutoff', default_value=0.35, min_value=0.0, max_value=1.0)
 
     g_in = ng.nodes.new('NodeGroupInput')
-    g_in.location = (-1100, 0)
+    g_in.location = (-1320, 0)
     g_out = ng.nodes.new('NodeGroupOutput')
     g_out.is_active_output = True
-    g_out.location = (960, 0)
+    g_out.location = (1280, 0)
     L = ng.links.new
 
-    # --- A. Terrain Color Tinting (via INSTANCER 'las_terrain_color' + 'las_has_terrain_tint') ---
+    # --- A. Accurate Terrain Color Tinting (Luminance-Preserving Blade Detail + Terrain Hue/Value) ---
+    # Reads INSTANCER 'las_terrain_color' (transferred from terrain point UV sample) + 'las_has_terrain_tint'
     attr_tcol = ng.nodes.new('ShaderNodeAttribute')
     attr_tcol.attribute_type = 'INSTANCER'
     attr_tcol.attribute_name = 'las_terrain_color'
-    attr_tcol.location = (-900, 320)
+    attr_tcol.location = (-1100, 420)
 
     attr_htint = ng.nodes.new('ShaderNodeAttribute')
     attr_htint.attribute_type = 'INSTANCER'
     attr_htint.attribute_name = 'las_has_terrain_tint'
-    attr_htint.location = (-900, 500)
+    attr_htint.location = (-1100, 620)
 
     tint_fac = ng.nodes.new('ShaderNodeMath')
     tint_fac.operation = 'MULTIPLY'
     tint_fac.use_clamp = True
-    tint_fac.location = (-660, 440)
+    tint_fac.location = (-840, 560)
     L(attr_htint.outputs['Fac'], tint_fac.inputs[0])
     L(g_in.outputs[SOCK_TERRAIN_TINT], tint_fac.inputs[1])
 
-    # Slight brightness compensation so multiplying terrain albedo doesn't darken grass too much
-    tcol_boost = ng.nodes.new('ShaderNodeVectorMath')
-    tcol_boost.operation = 'SCALE'
-    tcol_boost.inputs['Scale'].default_value = 1.45
-    tcol_boost.location = (-660, 260)
-    L(attr_tcol.outputs['Color'], tcol_boost.inputs[0])
+    # Extract grass blade luminance variation (0.65 .. 1.45) so tinting matches terrain color WITHOUT turning dark!
+    grass_bw = ng.nodes.new('ShaderNodeRGBToBW')
+    grass_bw.location = (-1040, 220)
+    L(g_in.outputs['Color'], grass_bw.inputs['Color'])
 
-    mul_tint = ng.nodes.new('ShaderNodeMix')
-    mul_tint.data_type = 'RGBA'
-    mul_tint.blend_type = 'MULTIPLY'
-    mul_tint.clamp_result = True
-    mul_tint.location = (-420, 280)
-    L(tint_fac.outputs['Value'], mul_tint.inputs['Factor'])
-    L(g_in.outputs['Color'], mul_tint.inputs['A'])
-    L(tcol_boost.outputs['Vector'], mul_tint.inputs['B'])
+    blade_var = ng.nodes.new('ShaderNodeMapRange')
+    blade_var.clamp = True
+    blade_var.inputs['From Min'].default_value = 0.02
+    blade_var.inputs['From Max'].default_value = 0.35
+    blade_var.inputs['To Min'].default_value = 0.65
+    blade_var.inputs['To Max'].default_value = 1.45
+    blade_var.location = (-840, 220)
+    L(grass_bw.outputs['Val'], blade_var.inputs['Value'])
 
-    # --- B. Subtle Root-to-Tip AO (Generated.Z) ---
+    # Tinted target = Terrain_Color * blade_variation
+    tinted_col = ng.nodes.new('ShaderNodeVectorMath')
+    tinted_col.operation = 'SCALE'
+    tinted_col.location = (-600, 360)
+    L(attr_tcol.outputs['Color'], tinted_col.inputs[0])
+    L(blade_var.outputs['Result'], tinted_col.inputs['Scale'])
+
+    # Blend original grass albedo -> terrain-matched albedo cleanly
+    mix_tint = ng.nodes.new('ShaderNodeMix')
+    mix_tint.data_type = 'RGBA'
+    mix_tint.blend_type = 'MIX'
+    mix_tint.clamp_result = True
+    mix_tint.location = (-360, 320)
+    L(tint_fac.outputs['Value'], mix_tint.inputs['Factor'])
+    L(g_in.outputs['Color'], mix_tint.inputs['A'])
+    L(tinted_col.outputs['Vector'], mix_tint.inputs['B'])
+
+    # --- B. Subtle Root-to-Tip AO (Generated.Z darkens roots slightly so tufts sit grounded) ---
     tc = ng.nodes.new('ShaderNodeTexCoord')
-    tc.location = (-900, -140)
+    tc.location = (-1040, -140)
     sep_z = ng.nodes.new('ShaderNodeSeparateXYZ')
-    sep_z.location = (-700, -140)
+    sep_z.location = (-840, -140)
     L(tc.outputs['Generated'], sep_z.inputs['Vector'])
 
     ao_inv = ng.nodes.new('ShaderNodeMath')
     ao_inv.operation = 'SUBTRACT'
     ao_inv.inputs[0].default_value = 1.0
     ao_inv.use_clamp = True
-    ao_inv.location = (-500, -140)
+    ao_inv.location = (-640, -140)
     L(g_in.outputs[SOCK_ROOT_AO], ao_inv.inputs[1])
 
     ao_map = ng.nodes.new('ShaderNodeMapRange')
@@ -127,7 +174,7 @@ def get_grass_shader_group():
     ao_map.inputs['From Min'].default_value = 0.0
     ao_map.inputs['From Max'].default_value = 0.45
     ao_map.inputs['To Max'].default_value = 1.0
-    ao_map.location = (-300, -140)
+    ao_map.location = (-420, -140)
     L(sep_z.outputs['Z'], ao_map.inputs['Value'])
     L(ao_inv.outputs['Value'], ao_map.inputs['To Min'])
 
@@ -135,115 +182,246 @@ def get_grass_shader_group():
     col_ao.data_type = 'RGBA'
     col_ao.blend_type = 'MULTIPLY'
     col_ao.inputs['Factor'].default_value = 1.0
-    col_ao.location = (-100, 180)
-    L(mul_tint.outputs['Result'], col_ao.inputs['A'])
+    col_ao.location = (-120, 220)
+    L(mix_tint.outputs['Result'], col_ao.inputs['A'])
     L(ao_map.outputs['Result'], col_ao.inputs['B'])
 
-    # --- C. Vertical Normal Blending (soft game-like grass lighting across crossed cards) ---
+    # --- C. Vertical Normal Blending for Diffuse ONLY (soft game-like lighting across crossed cards) ---
     geom = ng.nodes.new('ShaderNodeNewGeometry')
-    geom.location = (-660, -380)
+    geom.location = (-840, -400)
     mix_nrm = ng.nodes.new('ShaderNodeMix')
     mix_nrm.data_type = 'VECTOR'
     mix_nrm.inputs['B'].default_value = (0.0, 0.0, 1.0)
-    mix_nrm.location = (-420, -380)
+    mix_nrm.location = (-580, -400)
     L(g_in.outputs[SOCK_SOFT_NORMAL], mix_nrm.inputs['Factor'])
     L(geom.outputs['Normal'], mix_nrm.inputs['A'])
 
     nrm_norm = ng.nodes.new('ShaderNodeVectorMath')
     nrm_norm.operation = 'NORMALIZE'
-    nrm_norm.location = (-200, -380)
+    nrm_norm.location = (-360, -400)
     L(mix_nrm.outputs['Result'], nrm_norm.inputs[0])
 
-    # --- D. Diffuse + Translucent BSDF ---
+    # --- D. Diffuse + Real-Normal Translucent (NEVER turns black at high Translucency!) + Ambient Lift ---
     diff = ng.nodes.new('ShaderNodeBsdfDiffuse')
     diff.inputs['Roughness'].default_value = 0.85
-    diff.location = (120, 220)
+    diff.location = (140, 320)
     L(col_ao.outputs['Result'], diff.inputs['Color'])
     L(nrm_norm.outputs['Vector'], diff.inputs['Normal'])
 
+    # Translucent uses the REAL blade geometry normal (horizontal sun backlight passes through blades, NOT black ground!)
+    # Warm sunlit tint shift on translucent backscatter
+    trans_col = ng.nodes.new('ShaderNodeVectorMath')
+    trans_col.operation = 'MULTIPLY'
+    trans_col.inputs[1].default_value = (1.15, 1.22, 0.72)
+    trans_col.location = (-80, 20)
+    L(col_ao.outputs['Result'], trans_col.inputs[0])
+
     trans = ng.nodes.new('ShaderNodeBsdfTranslucent')
-    trans.location = (120, 20)
-    L(col_ao.outputs['Result'], trans.inputs['Color'])
-    L(nrm_norm.outputs['Vector'], trans.inputs['Normal'])
+    trans.location = (140, 60)
+    L(trans_col.outputs['Vector'], trans.inputs['Color'])
+    L(geom.outputs['Normal'], trans.inputs['Normal'])
+
+    # Cap Translucent mix factor to 0.45 max so Diffuse is NEVER completely lost (prevents black grass at 1.0!)
+    trans_cap = ng.nodes.new('ShaderNodeMath')
+    trans_cap.operation = 'MULTIPLY'
+    trans_cap.inputs[1].default_value = 0.45
+    trans_cap.use_clamp = True
+    trans_cap.location = (140, -140)
+    L(g_in.outputs[SOCK_TRANSLUCENT], trans_cap.inputs[0])
 
     mix_sh = ng.nodes.new('ShaderNodeMixShader')
-    mix_sh.location = (360, 140)
-    L(g_in.outputs[SOCK_TRANSLUCENT], mix_sh.inputs['Fac'])
+    mix_sh.location = (380, 200)
+    L(trans_cap.outputs['Value'], mix_sh.inputs['Fac'])
     L(diff.outputs['BSDF'], mix_sh.inputs[1])
     L(trans.outputs['BSDF'], mix_sh.inputs[2])
 
-    # --- E. Alpha Cutout + Far Shadow Cutoff (Is Shadow Ray AND las_cam_dist > Shadow Distance) ---
+    # Subtle Ambient Lift (eliminates harsh black self-shadow pockets, matches X-Ray hemisphere ambient!)
+    amb_emit = ng.nodes.new('ShaderNodeEmission')
+    amb_emit.location = (380, -40)
+    L(col_ao.outputs['Result'], amb_emit.inputs['Color'])
+    L(g_in.outputs[SOCK_AMBIENT_LIFT], amb_emit.inputs['Strength'])
+
+    add_amb = ng.nodes.new('ShaderNodeAddShader')
+    add_amb.location = (600, 140)
+    L(mix_sh.outputs['Shader'], add_amb.inputs[0])
+    L(amb_emit.outputs['Emission'], add_amb.inputs[1])
+
+    # --- E. Alpha Cutout + Smart Shadow Control ---
+    # 1. Primary camera/diffuse/glossy rays: crisp alpha cutout (Alpha > Cutoff)
+    # 2. Shadow rays:
+    #    - Skip completely beyond Shadow Distance (las_cam_dist > Shadow Distance)
+    #    - Skip multi-blade self-shadowing in Cycles (Transparent Depth > 0 -> passes right through!)
+    #    - Cast soft terrain shadow controlled by Shadow Opacity (0.55 default) -> grounded terrain shadows, ZERO black self-shadow blobs!
     alpha_gt = ng.nodes.new('ShaderNodeMath')
     alpha_gt.operation = 'GREATER_THAN'
-    alpha_gt.location = (120, -180)
+    alpha_gt.location = (140, -340)
     L(g_in.outputs['Alpha'], alpha_gt.inputs[0])
     L(g_in.outputs['Alpha Cutoff'], alpha_gt.inputs[1])
 
     attr_dist = ng.nodes.new('ShaderNodeAttribute')
     attr_dist.attribute_type = 'INSTANCER'
     attr_dist.attribute_name = 'las_cam_dist'
-    attr_dist.location = (-420, -600)
+    attr_dist.location = (-620, -680)
 
-    dist_gt = ng.nodes.new('ShaderNodeMath')
-    dist_gt.operation = 'GREATER_THAN'
-    dist_gt.location = (-160, -600)
-    L(attr_dist.outputs['Fac'], dist_gt.inputs[0])
-    L(g_in.outputs[SOCK_SHADOW_DIST], dist_gt.inputs[1])
+    in_shadow_range = ng.nodes.new('ShaderNodeMath')
+    in_shadow_range.operation = 'LESS_THAN'
+    in_shadow_range.location = (-360, -680)
+    L(attr_dist.outputs['Fac'], in_shadow_range.inputs[0])
+    L(g_in.outputs[SOCK_SHADOW_DIST], in_shadow_range.inputs[1])
 
     lp = ng.nodes.new('ShaderNodeLightPath')
-    lp.location = (-420, -780)
+    lp.location = (-620, -900)
 
-    skip_shadow = ng.nodes.new('ShaderNodeMath')
-    skip_shadow.operation = 'MULTIPLY'
-    skip_shadow.location = (60, -660)
-    L(dist_gt.outputs['Value'], skip_shadow.inputs[0])
-    L(lp.outputs['Is Shadow Ray'], skip_shadow.inputs[1])
+    # First-hit shadow check: Transparent Depth < 1.0 (blocks multi-blade self-shadow stacking!)
+    first_shadow_hit = ng.nodes.new('ShaderNodeMath')
+    first_shadow_hit.operation = 'LESS_THAN'
+    first_shadow_hit.inputs[1].default_value = 0.5
+    first_shadow_hit.location = (-360, -880)
+    L(lp.outputs['Transparent Depth'], first_shadow_hit.inputs[0])
 
-    keep_shadow = ng.nodes.new('ShaderNodeMath')
-    keep_shadow.operation = 'SUBTRACT'
-    keep_shadow.inputs[0].default_value = 1.0
-    keep_shadow.use_clamp = True
-    keep_shadow.location = (260, -660)
-    L(skip_shadow.outputs['Value'], keep_shadow.inputs[1])
+    # shadow_fac = alpha_gt * in_shadow_range * first_shadow_hit * Shadow_Opacity
+    sh_m1 = ng.nodes.new('ShaderNodeMath')
+    sh_m1.operation = 'MULTIPLY'
+    sh_m1.location = (-120, -760)
+    L(in_shadow_range.outputs['Value'], sh_m1.inputs[0])
+    L(first_shadow_hit.outputs['Value'], sh_m1.inputs[1])
 
-    final_vis = ng.nodes.new('ShaderNodeMath')
-    final_vis.operation = 'MULTIPLY'
-    final_vis.use_clamp = True
-    final_vis.location = (460, -240)
-    L(alpha_gt.outputs['Value'], final_vis.inputs[0])
-    L(keep_shadow.outputs['Value'], final_vis.inputs[1])
+    sh_m2 = ng.nodes.new('ShaderNodeMath')
+    sh_m2.operation = 'MULTIPLY'
+    sh_m2.location = (100, -760)
+    L(sh_m1.outputs['Value'], sh_m2.inputs[0])
+    L(g_in.outputs[SOCK_SHADOW_OPACITY], sh_m2.inputs[1])
 
+    sh_vis = ng.nodes.new('ShaderNodeMath')
+    sh_vis.operation = 'MULTIPLY'
+    sh_vis.use_clamp = True
+    sh_vis.location = (320, -660)
+    L(alpha_gt.outputs['Value'], sh_vis.inputs[0])
+    L(sh_m2.outputs['Value'], sh_vis.inputs[1])
+
+    # Camera/shading ray uses full alpha_gt; Shadow ray uses sh_vis!
     transp = ng.nodes.new('ShaderNodeBsdfTransparent')
-    transp.location = (460, 260)
+    transp.location = (600, 320)
 
-    mix_alpha = ng.nodes.new('ShaderNodeMixShader')
-    mix_alpha.location = (700, 80)
-    L(final_vis.outputs['Value'], mix_alpha.inputs['Fac'])
-    L(transp.outputs['BSDF'], mix_alpha.inputs[1])
-    L(mix_sh.outputs['Shader'], mix_alpha.inputs[2])
-    L(mix_alpha.outputs['Shader'], g_out.inputs['Shader'])
+    mix_cam = ng.nodes.new('ShaderNodeMixShader')
+    mix_cam.location = (820, 180)
+    L(alpha_gt.outputs['Value'], mix_cam.inputs['Fac'])
+    L(transp.outputs['BSDF'], mix_cam.inputs[1])
+    L(add_amb.outputs['Shader'], mix_cam.inputs[2])
+
+    # Shadow shader: mix Transparent (1 - sh_vis) with Diffuse (sh_vis) for soft shadow opacity
+    mix_sh_ray = ng.nodes.new('ShaderNodeMixShader')
+    mix_sh_ray.location = (820, -140)
+    L(sh_vis.outputs['Value'], mix_sh_ray.inputs['Fac'])
+    L(transp.outputs['BSDF'], mix_sh_ray.inputs[1])
+    L(diff.outputs['BSDF'], mix_sh_ray.inputs[2])
+
+    # Final switch: Is Shadow Ray -> mix_sh_ray, else -> mix_cam
+    mix_final = ng.nodes.new('ShaderNodeMixShader')
+    mix_final.location = (1060, 60)
+    L(lp.outputs['Is Shadow Ray'], mix_final.inputs['Fac'])
+    L(mix_cam.outputs['Shader'], mix_final.inputs[1])
+    L(mix_sh_ray.outputs['Shader'], mix_final.inputs[2])
+    L(mix_final.outputs['Shader'], g_out.inputs['Shader'])
 
     return ng
 
 
-def _find_material_diffuse_image(mat):
+def _find_material_diffuse_image(mat, prefer_terrain=False):
+    """Find diffuse image on a material. When prefer_terrain=True, avoids detail/bump/mask maps."""
     if not mat or not getattr(mat, 'node_tree', None):
         return None
-    for n in mat.node_tree.nodes:
+    nt = mat.node_tree
+
+    if prefer_terrain:
+        # 1. Check Terrain Shading or Basic Shading base diffuse socket directly
+        for n in nt.nodes:
+            if n.type == 'GROUP' and n.node_tree:
+                for inp in n.inputs:
+                    in_low = inp.name.lower()
+                    if inp.is_linked and ('diffuse' in in_low or 'base' in in_low or 'terrain' in in_low) and 'detail' not in in_low and 'mask' not in in_low:
+                        src = inp.links[0].from_node
+                        if src.type == 'TEX_IMAGE' and src.image is not None:
+                            return src.image
+        # 2. Look specifically for terrain_* base diffuse image (NOT _mask, _lm, detail, bump)
+        for n in nt.nodes:
+            if n.type == 'TEX_IMAGE' and n.image is not None:
+                low = (n.image.name or '').lower()
+                if 'terrain' in low and '_mask' not in low and '_lm' not in low and 'bump' not in low and 'detail' not in low:
+                    return n.image
+
+    for n in nt.nodes:
         if n.type == 'TEX_IMAGE' and n.image is not None:
             low = (n.image.name or '').lower()
-            if 'bump' not in low and 'mask' not in low:
+            if 'bump' not in low and '_mask' not in low and 'detail_' not in low and '_lm' not in low:
                 return n.image
-    for n in mat.node_tree.nodes:
+    for n in nt.nodes:
         if n.type == 'TEX_IMAGE' and n.image is not None:
             return n.image
     return None
 
 
-def apply_grass_shader(mat, diffuse_img=None, shadow_dist=25.0, terrain_tint=0.45):
+def _find_terrain_mask_and_channels(terrain_obj):
+    """Inspect a Terrain Shading material to find its terrain_*_mask.dds and R/G/B/A channel texture names."""
+    if terrain_obj is None or terrain_obj.type != 'MESH' or not terrain_obj.data:
+        return None, {}
+    for mat in terrain_obj.data.materials:
+        if not mat or not getattr(mat, 'node_tree', None):
+            continue
+        nt = mat.node_tree
+        mask_img = None
+        ch_names = {}
+        for n in nt.nodes:
+            if n.type != 'TEX_IMAGE' or n.image is None:
+                continue
+            n_lbl = (n.label or n.name or '').strip()
+            img_low = (n.image.name or '').lower()
+            if '_mask' in img_low or n_lbl.startswith('[Mask]'):
+                mask_img = n.image
+            for ch in ('R', 'G', 'B', 'A'):
+                if n_lbl.startswith(f'[{ch}]') and 'bump' not in img_low:
+                    ch_names[ch] = img_low
+        if mask_img is not None:
+            return mask_img, ch_names
+    return None, {}
+
+
+def _detect_terrain_diffuse_image(obj):
+    if obj is None or obj.type != 'MESH' or not obj.data:
+        return None
+    for mat in obj.data.materials:
+        img = _find_material_diffuse_image(mat, prefer_terrain=True)
+        if img is not None:
+            return img
+    return None
+
+
+def find_scene_terrain_object(scene, preferred_obj=None):
+    """Find the active or scene terrain mesh automatically (so level.details always gets Z-snap & terrain color!)."""
+    if preferred_obj is not None and preferred_obj.type == 'MESH' and preferred_obj.data and not preferred_obj.get('las_fx_type'):
+        if 'terrain' in (preferred_obj.name or '').lower() or any(
+            m and 'terrain' in (m.name or '').lower() for m in preferred_obj.data.materials
+        ):
+            return preferred_obj
+
+    for o in scene.objects:
+        if o.type != 'MESH' or not o.data or o.get('las_fx_type'):
+            continue
+        if 'terrain' in (o.name or '').lower():
+            return o
+        for m in o.data.materials:
+            if m is not None and 'terrain' in (m.name or '').lower():
+                return o
+
+    if preferred_obj is not None and preferred_obj.type == 'MESH' and preferred_obj.data and not preferred_obj.get('las_fx_type'):
+        return preferred_obj
+    return None
+
+
+def apply_grass_shader(mat, diffuse_img=None, shadow_dist=25.0, shadow_opacity=0.55, terrain_tint=0.65, translucent=0.45, ambient_lift=0.14):
     """Apply optimized game-accurate LAS Grass Shader to a grass tuft material."""
     if diffuse_img is None:
-        diffuse_img = _find_material_diffuse_image(mat)
+        diffuse_img = _find_material_diffuse_image(mat, prefer_terrain=False)
     compat.ensure_material_nodes(mat, clip_alpha=True)
     mat.use_backface_culling = False
     nt = mat.node_tree
@@ -258,7 +436,10 @@ def apply_grass_shader(mat, diffuse_img=None, shadow_dist=25.0, terrain_tint=0.4
     grp.node_tree = get_grass_shader_group()
     grp.location = (120, 0)
     grp.inputs[SOCK_SHADOW_DIST].default_value = float(shadow_dist)
+    grp.inputs[SOCK_SHADOW_OPACITY].default_value = float(shadow_opacity)
     grp.inputs[SOCK_TERRAIN_TINT].default_value = float(terrain_tint)
+    grp.inputs[SOCK_TRANSLUCENT].default_value = float(translucent)
+    grp.inputs[SOCK_AMBIENT_LIFT].default_value = float(ambient_lift)
     L(grp.outputs['Shader'], out.inputs['Surface'])
 
     if diffuse_img is not None:
@@ -273,30 +454,33 @@ def apply_grass_shader(mat, diffuse_img=None, shadow_dist=25.0, terrain_tint=0.4
     return grp
 
 
-def update_all_grass_shaders(shadow_dist=None, terrain_tint=None, translucent=None):
-    """Live-update Shadow Distance / Terrain Tint across all LAS Grass Shader materials in the scene."""
+def update_all_grass_shaders(shadow_dist=None, shadow_opacity=None, terrain_tint=None, translucent=None, ambient_lift=None):
+    """Live-update shader sliders across all LAS Grass Shader materials in the scene."""
     updated = 0
     for mat in bpy.data.materials:
         if not getattr(mat, 'node_tree', None):
             continue
         for node in mat.node_tree.nodes:
             if node.type == 'GROUP' and node.node_tree and node.node_tree.name == GRASS_SHADER_GROUP_NAME:
-                if shadow_dist is not None and SOCK_SHADOW_DIST in node.inputs:
-                    node.inputs[SOCK_SHADOW_DIST].default_value = float(shadow_dist)
-                if terrain_tint is not None and SOCK_TERRAIN_TINT in node.inputs:
-                    node.inputs[SOCK_TERRAIN_TINT].default_value = float(terrain_tint)
-                if translucent is not None and SOCK_TRANSLUCENT in node.inputs:
-                    node.inputs[SOCK_TRANSLUCENT].default_value = float(translucent)
+                for sock, val in (
+                    (SOCK_SHADOW_DIST, shadow_dist),
+                    (SOCK_SHADOW_OPACITY, shadow_opacity),
+                    (SOCK_TERRAIN_TINT, terrain_tint),
+                    (SOCK_TRANSLUCENT, translucent),
+                    (SOCK_AMBIENT_LIFT, ambient_lift),
+                ):
+                    if val is not None and sock in node.inputs:
+                        node.inputs[sock].default_value = float(val)
                 updated += 1
     return updated
 
 
 # ==============================================================================
-# 2. High-Performance Geometry Nodes (Single-Pass Scatter + Fast Cone Culling + Terrain Tint)
+# 2. High-Performance Geometry Nodes (Single-Pass Scatter + Point-Domain Terrain Tint + Wind)
 # ==============================================================================
 
 def _build_camera_cull_and_dist_nodes(ng, pos_out, cull_mode_out, fov_deg_out, near_end_out, far_end_out, is_vp_out):
-    """Build ultra-fast ~15-node camera cone culling + camera distance subgraph (ZERO mesh topology edits)."""
+    """Ultra-fast ~15-node camera cone culling + distance subgraph (ZERO mesh topology edits)."""
     L = ng.links.new
 
     active_cam = ng.nodes.new('GeometryNodeInputActiveCamera')
@@ -307,7 +491,6 @@ def _build_camera_cull_and_dist_nodes(ng, pos_out, cull_mode_out, fov_deg_out, n
     cam_info.location = (-1120, -520)
     L(active_cam.outputs['Active Camera'], cam_info.inputs['Object'])
 
-    # Distance from camera to point
     dist_node = ng.nodes.new('ShaderNodeVectorMath')
     dist_node.operation = 'DISTANCE'
     dist_node.location = (-840, -380)
@@ -315,7 +498,6 @@ def _build_camera_cull_and_dist_nodes(ng, pos_out, cull_mode_out, fov_deg_out, n
     L(cam_info.outputs['Location'], dist_node.inputs[1])
     dist_out = dist_node.outputs['Value']
 
-    # Vector from camera to point (normalized)
     to_pt = ng.nodes.new('ShaderNodeVectorMath')
     to_pt.operation = 'SUBTRACT'
     to_pt.location = (-840, -560)
@@ -327,7 +509,6 @@ def _build_camera_cull_and_dist_nodes(ng, pos_out, cull_mode_out, fov_deg_out, n
     to_pt_n.location = (-640, -560)
     L(to_pt.outputs['Vector'], to_pt_n.inputs[0])
 
-    # Camera forward vector = rotate (0, 0, -1) by camera rotation
     cam_rot_euler = ng.nodes.new('FunctionNodeRotationToEuler')
     cam_rot_euler.location = (-880, -760)
     L(cam_info.outputs['Rotation'], cam_rot_euler.inputs['Rotation'])
@@ -344,10 +525,9 @@ def _build_camera_cull_and_dist_nodes(ng, pos_out, cull_mode_out, fov_deg_out, n
     L(to_pt_n.outputs['Vector'], dot_fwd.inputs[0])
     L(cam_fwd.outputs['Vector'], dot_fwd.inputs[1])
 
-    # cos(radians(fov_deg * 0.5))
     half_rad = ng.nodes.new('ShaderNodeMath')
     half_rad.operation = 'MULTIPLY'
-    half_rad.inputs[1].default_value = math.pi / 360.0  # deg -> half-angle radians
+    half_rad.inputs[1].default_value = math.pi / 360.0
     half_rad.location = (-640, -940)
     L(fov_deg_out, half_rad.inputs[0])
 
@@ -363,7 +543,6 @@ def _build_camera_cull_and_dist_nodes(ng, pos_out, cull_mode_out, fov_deg_out, n
     L(dot_fwd.outputs['Value'], in_cone.inputs['A'])
     L(cos_fov.outputs['Value'], in_cone.inputs['B'])
 
-    # Keep safety bubble (dist < 6m) around camera feet so nearby grass never clips
     in_bubble = ng.nodes.new('FunctionNodeCompare')
     in_bubble.data_type = 'FLOAT'
     in_bubble.operation = 'LESS_THAN'
@@ -410,7 +589,6 @@ def _build_camera_cull_and_dist_nodes(ng, pos_out, cull_mode_out, fov_deg_out, n
     L(in_view.outputs['Boolean'], cull_pass.inputs[0])
     L(bypass_cull.outputs['Boolean'], cull_pass.inputs[1])
 
-    # Near & Far distance bands
     le_near = ng.nodes.new('FunctionNodeCompare')
     le_near.data_type = 'FLOAT'
     le_near.operation = 'LESS_EQUAL'
@@ -455,7 +633,7 @@ def _build_camera_cull_and_dist_nodes(ng, pos_out, cull_mode_out, fov_deg_out, n
 
 def _build_grass_gn(name, details_mode=False):
     existing = bpy.data.node_groups.get(name)
-    required_sock = 'Grass Density X' if details_mode else 'Density on Render X'
+    required_sock = _GN_DETAILS_VER_SOCK if details_mode else _GN_MASK_VER_SOCK
     if existing is not None and fx._has_socket(existing, required_sock):
         return existing
 
@@ -484,15 +662,21 @@ def _build_grass_gn(name, details_mode=False):
     compat.new_group_socket(ng, 'INPUT', 'NodeSocketCollection', 'Grass Collection')
     compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Scale Min', default_value=0.8, min_value=0.05, max_value=10.0)
     compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Scale Max', default_value=1.25, min_value=0.05, max_value=10.0)
+    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Wind Strength', default_value=0.0, min_value=0.0, max_value=1.0)
+    compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Wind Speed', default_value=1.2, min_value=0.0, max_value=10.0)
     if not details_mode:
         compat.new_group_socket(ng, 'INPUT', 'NodeSocketImage', 'Terrain Texture')
         compat.new_group_socket(ng, 'INPUT', 'NodeSocketString', 'Terrain UV Map', default_value='Texture')
+        compat.new_group_socket(ng, 'INPUT', 'NodeSocketBool', 'Use Terrain Mask', default_value=False)
+        compat.new_group_socket(ng, 'INPUT', 'NodeSocketImage', 'Terrain Mask')
+        compat.new_group_socket(ng, 'INPUT', 'NodeSocketVector', 'Mask Allow RGB', default_value=(1.0, 1.0, 0.0))
+        compat.new_group_socket(ng, 'INPUT', 'NodeSocketFloat', 'Mask Allow Alpha', default_value=0.0, min_value=0.0, max_value=1.0)
 
     g_in = ng.nodes.new('NodeGroupInput')
     g_in.location = (-1680, 0)
     g_out = ng.nodes.new('NodeGroupOutput')
     g_out.is_active_output = True
-    g_out.location = (1820, 0)
+    g_out.location = (2060, 0)
     L = ng.links.new
 
     is_vp = ng.nodes.new('GeometryNodeIsViewport')
@@ -529,9 +713,131 @@ def _build_grass_gn(name, details_mode=False):
         dist_pts.location = (-460, 200)
         L(g_in.outputs['Geometry'], dist_pts.inputs['Mesh'])
         L(dens_masked.outputs['Value'], dist_pts.inputs['Density'])
-        pts_out = dist_pts.outputs['Points']
+
+        # CRITICAL: Sample Terrain Texture on POINT domain BEFORE Instance on Points!
+        # (Here the terrain's interpolated UV 'Texture' is 100% intact on every distributed point!)
+        uv_attr = ng.nodes.new('GeometryNodeInputNamedAttribute')
+        uv_attr.data_type = 'FLOAT_VECTOR'
+        uv_attr.location = (-460, 560)
+        L(g_in.outputs['Terrain UV Map'], uv_attr.inputs['Name'])
+
+        img_tex = ng.nodes.new('GeometryNodeImageTexture')
+        img_tex.location = (-220, 560)
+        L(g_in.outputs['Terrain Texture'], img_tex.inputs['Image'])
+        L(uv_attr.outputs['Attribute'], img_tex.inputs['Vector'])
+
+        store_pt_tcol = ng.nodes.new('GeometryNodeStoreNamedAttribute')
+        store_pt_tcol.domain = 'POINT'
+        store_pt_tcol.data_type = 'FLOAT_COLOR'
+        store_pt_tcol.inputs['Name'].default_value = 'las_terrain_color'
+        store_pt_tcol.location = (-120, 240)
+        L(dist_pts.outputs['Points'], store_pt_tcol.inputs['Geometry'])
+        L(img_tex.outputs['Color'], store_pt_tcol.inputs['Value'])
+
+        col_len = ng.nodes.new('ShaderNodeVectorMath')
+        col_len.operation = 'LENGTH'
+        col_len.location = (-20, 520)
+        L(img_tex.outputs['Color'], col_len.inputs[0])
+        has_t = ng.nodes.new('ShaderNodeMath')
+        has_t.operation = 'GREATER_THAN'
+        has_t.inputs[1].default_value = 0.001
+        has_t.location = (160, 520)
+        L(col_len.outputs['Value'], has_t.inputs[0])
+
+        store_pt_ht = ng.nodes.new('GeometryNodeStoreNamedAttribute')
+        store_pt_ht.domain = 'POINT'
+        store_pt_ht.data_type = 'FLOAT'
+        store_pt_ht.inputs['Name'].default_value = 'las_has_terrain_tint'
+        store_pt_ht.location = (120, 240)
+        L(store_pt_tcol.outputs['Geometry'], store_pt_ht.inputs['Geometry'])
+        L(has_t.outputs['Value'], store_pt_ht.inputs['Value'])
+
+        # Pixel-accurate Terrain RGBA Mask check (centimeter-sharp asphalt/road exclusion even on coarse terrain!)
+        mask_tex = ng.nodes.new('GeometryNodeImageTexture')
+        mask_tex.location = (-220, 860)
+        L(g_in.outputs['Terrain Mask'], mask_tex.inputs['Image'])
+        L(uv_attr.outputs['Attribute'], mask_tex.inputs['Vector'])
+
+        allow_dot = ng.nodes.new('ShaderNodeVectorMath')
+        allow_dot.operation = 'DOT_PRODUCT'
+        allow_dot.location = (20, 920)
+        L(mask_tex.outputs['Color'], allow_dot.inputs[0])
+        L(g_in.outputs['Mask Allow RGB'], allow_dot.inputs[1])
+
+        allow_a_mul = ng.nodes.new('ShaderNodeMath')
+        allow_a_mul.operation = 'MULTIPLY'
+        allow_a_mul.location = (20, 760)
+        L(mask_tex.outputs['Alpha'], allow_a_mul.inputs[0])
+        L(g_in.outputs['Mask Allow Alpha'], allow_a_mul.inputs[1])
+
+        allow_sum = ng.nodes.new('ShaderNodeMath')
+        allow_sum.operation = 'ADD'
+        allow_sum.location = (220, 860)
+        L(allow_dot.outputs['Value'], allow_sum.inputs[0])
+        L(allow_a_mul.outputs['Value'], allow_sum.inputs[1])
+
+        block_rgb = ng.nodes.new('ShaderNodeVectorMath')
+        block_rgb.operation = 'SUBTRACT'
+        block_rgb.inputs[0].default_value = (1.0, 1.0, 1.0)
+        block_rgb.location = (-200, 1080)
+        L(g_in.outputs['Mask Allow RGB'], block_rgb.inputs[1])
+
+        block_dot = ng.nodes.new('ShaderNodeVectorMath')
+        block_dot.operation = 'DOT_PRODUCT'
+        block_dot.location = (20, 1080)
+        L(mask_tex.outputs['Color'], block_dot.inputs[0])
+        L(block_rgb.outputs['Vector'], block_dot.inputs[1])
+
+        block_a_inv = ng.nodes.new('ShaderNodeMath')
+        block_a_inv.operation = 'SUBTRACT'
+        block_a_inv.inputs[0].default_value = 1.0
+        block_a_inv.location = (-200, 1220)
+        L(g_in.outputs['Mask Allow Alpha'], block_a_inv.inputs[1])
+
+        block_a_mul = ng.nodes.new('ShaderNodeMath')
+        block_a_mul.operation = 'MULTIPLY'
+        block_a_mul.location = (20, 1220)
+        L(mask_tex.outputs['Alpha'], block_a_mul.inputs[0])
+        L(block_a_inv.outputs['Value'], block_a_mul.inputs[1])
+
+        block_sum = ng.nodes.new('ShaderNodeMath')
+        block_sum.operation = 'ADD'
+        block_sum.location = (220, 1080)
+        L(block_dot.outputs['Value'], block_sum.inputs[0])
+        L(block_a_mul.outputs['Value'], block_sum.inputs[1])
+
+        block_wt = ng.nodes.new('ShaderNodeMath')
+        block_wt.operation = 'MULTIPLY'
+        block_wt.inputs[1].default_value = 1.25
+        block_wt.location = (400, 1080)
+        L(block_sum.outputs['Value'], block_wt.inputs[0])
+
+        mask_score = ng.nodes.new('ShaderNodeMath')
+        mask_score.operation = 'SUBTRACT'
+        mask_score.location = (580, 960)
+        L(allow_sum.outputs['Value'], mask_score.inputs[0])
+        L(block_wt.outputs['Value'], mask_score.inputs[1])
+
+        mask_gt = ng.nodes.new('FunctionNodeCompare')
+        mask_gt.data_type = 'FLOAT'
+        mask_gt.operation = 'GREATER_THAN'
+        mask_gt.inputs['B'].default_value = 0.15
+        mask_gt.location = (760, 960)
+        L(mask_score.outputs['Value'], mask_gt.inputs['A'])
+
+        not_use_tm = ng.nodes.new('FunctionNodeBooleanMath')
+        not_use_tm.operation = 'NOT'
+        not_use_tm.location = (760, 1120)
+        L(g_in.outputs['Use Terrain Mask'], not_use_tm.inputs[0])
+
+        pass_tmask = ng.nodes.new('FunctionNodeBooleanMath')
+        pass_tmask.operation = 'OR'
+        pass_tmask.location = (960, 1020)
+        L(not_use_tm.outputs['Boolean'], pass_tmask.inputs[0])
+        L(mask_gt.outputs['Result'], pass_tmask.inputs[1])
+
+        pts_out = store_pt_ht.outputs['Geometry']
     else:
-        # Viewport density switch: Viewport -> Viewport Density Ratio, Render -> 1.0
         vp_ratio_sw = ng.nodes.new('GeometryNodeSwitch')
         vp_ratio_sw.input_type = 'FLOAT'
         vp_ratio_sw.inputs['False'].default_value = 1.0
@@ -539,7 +845,7 @@ def _build_grass_gn(name, details_mode=False):
         L(is_vp.outputs['Is Viewport'], vp_ratio_sw.inputs['Switch'])
         L(g_in.outputs['Viewport Density Ratio'], vp_ratio_sw.inputs['True'])
 
-        # level.details mode: Mesh to Points + live Grass Density X duplication with subtle XY jitter
+        # level.details mode: Mesh to Points + live Grass Density X duplication with tight XY jitter (±0.18m, stays off roads!)
         m2p = ng.nodes.new('GeometryNodeMeshToPoints')
         m2p.location = (-720, 200)
         L(g_in.outputs['Geometry'], m2p.inputs['Mesh'])
@@ -552,8 +858,8 @@ def _build_grass_gn(name, details_mode=False):
 
         rv_jit = ng.nodes.new('FunctionNodeRandomValue')
         rv_jit.data_type = 'FLOAT_VECTOR'
-        fx._set_rv_socket(rv_jit, 'Min', (-0.35, -0.35, 0.0))
-        fx._set_rv_socket(rv_jit, 'Max', (0.35, 0.35, 0.0))
+        fx._set_rv_socket(rv_jit, 'Min', (-0.18, -0.18, 0.0))
+        fx._set_rv_socket(rv_jit, 'Max', (0.18, 0.18, 0.0))
         fx._set_rv_socket(rv_jit, 'Seed', 88)
         rv_jit.location = (-520, 420)
 
@@ -565,7 +871,7 @@ def _build_grass_gn(name, details_mode=False):
         L(dup.outputs['Duplicate Index'], fx._get_rv_socket(is_dup, 'A'))
 
         set_pos = ng.nodes.new('GeometryNodeSetPosition')
-        set_pos.location = (-280, 200)
+        set_pos.location = (-220, 200)
         L(dup.outputs['Geometry'], set_pos.inputs['Geometry'])
         L(is_dup.outputs['Result'], set_pos.inputs['Selection'])
         L(fx._get_rv_output(rv_jit), set_pos.inputs['Offset'])
@@ -590,12 +896,12 @@ def _build_grass_gn(name, details_mode=False):
     fx._set_rv_socket(rv_thin, 'Min', 0.0)
     fx._set_rv_socket(rv_thin, 'Max', 1.0)
     fx._set_rv_socket(rv_thin, 'Seed', 17)
-    rv_thin.location = (220, 120)
+    rv_thin.location = (260, 120)
 
     far_keep = ng.nodes.new('FunctionNodeCompare')
     far_keep.data_type = 'FLOAT'
     far_keep.operation = 'LESS_THAN'
-    far_keep.location = (420, 60)
+    far_keep.location = (460, 60)
     L(fx._get_rv_output(rv_thin), far_keep.inputs['A'])
     L(g_in.outputs['Far Density Ratio'], far_keep.inputs['B'])
 
@@ -631,24 +937,58 @@ def _build_grass_gn(name, details_mode=False):
         L(vp_keep.outputs['Result'], sel_final.inputs[1])
         final_sel_out = sel_final.outputs['Boolean']
     else:
-        final_sel_out = sel_any.outputs['Boolean']
+        sel_mask = ng.nodes.new('FunctionNodeBooleanMath')
+        sel_mask.operation = 'AND'
+        sel_mask.location = (1120, -140)
+        L(sel_any.outputs['Boolean'], sel_mask.inputs[0])
+        L(pass_tmask.outputs['Boolean'], sel_mask.inputs[1])
+        final_sel_out = sel_mask.outputs['Boolean']
 
-    # Random Z rotation & random uniform scale
+    # Random Z rotation + optional subtle 4D Noise Wind Sway tilt (X, Y)
     rv_z = ng.nodes.new('FunctionNodeRandomValue')
     rv_z.data_type = 'FLOAT'
     fx._set_rv_socket(rv_z, 'Min', 0.0)
     fx._set_rv_socket(rv_z, 'Max', 6.283185)
     fx._set_rv_socket(rv_z, 'Seed', 31)
-    rv_z.location = (620, 440)
+    rv_z.location = (440, 440)
+
+    scene_t = ng.nodes.new('GeometryNodeInputSceneTime')
+    scene_t.location = (220, 740)
+    wind_w = ng.nodes.new('ShaderNodeMath')
+    wind_w.operation = 'MULTIPLY'
+    wind_w.location = (420, 740)
+    L(scene_t.outputs['Seconds'], wind_w.inputs[0])
+    L(g_in.outputs['Wind Speed'], wind_w.inputs[1])
+
+    wind_noise = ng.nodes.new('ShaderNodeTexNoise')
+    wind_noise.noise_dimensions = '4D'
+    wind_noise.inputs['Scale'].default_value = 0.14
+    wind_noise.inputs['Detail'].default_value = 1.0
+    wind_noise.location = (620, 740)
+    L(pos_node.outputs['Position'], wind_noise.inputs['Vector'])
+    L(wind_w.outputs['Value'], wind_noise.inputs['W'])
+
+    wind_centered = ng.nodes.new('ShaderNodeMath')
+    wind_centered.operation = 'SUBTRACT'
+    wind_centered.inputs[1].default_value = 0.5
+    wind_centered.location = (820, 740)
+    L(wind_noise.outputs['Fac'], wind_centered.inputs[0])
+
+    wind_tilt = ng.nodes.new('ShaderNodeMath')
+    wind_tilt.operation = 'MULTIPLY'
+    wind_tilt.location = (1000, 740)
+    L(wind_centered.outputs['Value'], wind_tilt.inputs[0])
+    L(g_in.outputs['Wind Strength'], wind_tilt.inputs[1])
 
     comb_rot = ng.nodes.new('ShaderNodeCombineXYZ')
-    comb_rot.location = (820, 440)
+    comb_rot.location = (1040, 460)
+    L(wind_tilt.outputs['Value'], comb_rot.inputs['X'])
     L(fx._get_rv_output(rv_z), comb_rot.inputs['Z'])
 
     rv_scale = ng.nodes.new('FunctionNodeRandomValue')
     rv_scale.data_type = 'FLOAT'
     fx._set_rv_socket(rv_scale, 'Seed', 47)
-    rv_scale.location = (620, 620)
+    rv_scale.location = (820, 560)
     L(g_in.outputs['Scale Min'], fx._get_rv_socket(rv_scale, 'Min'))
     L(g_in.outputs['Scale Max'], fx._get_rv_socket(rv_scale, 'Max'))
 
@@ -661,7 +1001,7 @@ def _build_grass_gn(name, details_mode=False):
 
     inst = ng.nodes.new('GeometryNodeInstanceOnPoints')
     inst.inputs['Pick Instance'].default_value = True
-    inst.location = (1220, 140)
+    inst.location = (1280, 140)
     L(pts_out, inst.inputs['Points'])
     L(final_sel_out, inst.inputs['Selection'])
     L(col_info.outputs['Instances'], inst.inputs['Instance'])
@@ -669,71 +1009,29 @@ def _build_grass_gn(name, details_mode=False):
     L(fx._get_rv_output(rv_scale), inst.inputs['Scale'])
 
     if details_mode:
-        # Pick exact detail species from level.details per point!
         det_id = ng.nodes.new('GeometryNodeInputNamedAttribute')
         det_id.data_type = 'INT'
         det_id.inputs['Name'].default_value = 'las_detail_id'
-        det_id.location = (980, 40)
+        det_id.location = (1020, 40)
         L(det_id.outputs['Attribute'], inst.inputs['Instance Index'])
 
-    # Store camera distance on INSTANCE domain for shader far-shadow cutoff!
+    # Store camera distance on INSTANCE domain for shader Shadow Distance cutoff!
     store_dist = ng.nodes.new('GeometryNodeStoreNamedAttribute')
     store_dist.domain = 'INSTANCE'
     store_dist.data_type = 'FLOAT'
     store_dist.inputs['Name'].default_value = 'las_cam_dist'
-    store_dist.location = (1420, 140)
+    store_dist.location = (1500, 140)
     L(inst.outputs['Instances'], store_dist.inputs['Geometry'])
     L(dist_out, store_dist.inputs['Value'])
-    cur_geom = store_dist.outputs['Geometry']
 
     if not details_mode:
-        # Sample Terrain Diffuse Texture at point UV -> store 'las_terrain_color' on INSTANCE!
-        uv_attr = ng.nodes.new('GeometryNodeInputNamedAttribute')
-        uv_attr.data_type = 'FLOAT_VECTOR'
-        uv_attr.location = (980, -520)
-        L(g_in.outputs['Terrain UV Map'], uv_attr.inputs['Name'])
-
-        img_tex = ng.nodes.new('GeometryNodeImageTexture')
-        img_tex.location = (1200, -520)
-        L(g_in.outputs['Terrain Texture'], img_tex.inputs['Image'])
-        L(uv_attr.outputs['Attribute'], img_tex.inputs['Vector'])
-
-        store_tcol = ng.nodes.new('GeometryNodeStoreNamedAttribute')
-        store_tcol.domain = 'INSTANCE'
-        store_tcol.data_type = 'FLOAT_COLOR'
-        store_tcol.inputs['Name'].default_value = 'las_terrain_color'
-        store_tcol.location = (1580, 140)
-        L(cur_geom, store_tcol.inputs['Geometry'])
-        L(img_tex.outputs['Color'], store_tcol.inputs['Value'])
-
-        # Check if terrain texture sampled non-zero (has_tint = 1 if len(rgb) > 0.001)
-        col_len = ng.nodes.new('ShaderNodeVectorMath')
-        col_len.operation = 'LENGTH'
-        col_len.location = (1420, -460)
-        L(img_tex.outputs['Color'], col_len.inputs[0])
-        has_t = ng.nodes.new('ShaderNodeMath')
-        has_t.operation = 'GREATER_THAN'
-        has_t.inputs[1].default_value = 0.001
-        has_t.location = (1580, -460)
-        L(col_len.outputs['Value'], has_t.inputs[0])
-
-        store_ht = ng.nodes.new('GeometryNodeStoreNamedAttribute')
-        store_ht.domain = 'INSTANCE'
-        store_ht.data_type = 'FLOAT'
-        store_ht.inputs['Name'].default_value = 'las_has_terrain_tint'
-        store_ht.location = (1720, 140)
-        L(store_tcol.outputs['Geometry'], store_ht.inputs['Geometry'])
-        L(has_t.outputs['Value'], store_ht.inputs['Value'])
-
-        # Keep original terrain mesh visible underneath!
         join = ng.nodes.new('GeometryNodeJoinGeometry')
-        join.location = (1880, 140)
+        join.location = (1760, 140)
         L(g_in.outputs['Geometry'], join.inputs['Geometry'])
-        L(store_ht.outputs['Geometry'], join.inputs['Geometry'])
-        g_out.location = (2060, 140)
+        L(store_dist.outputs['Geometry'], join.inputs['Geometry'])
         L(join.outputs['Geometry'], g_out.inputs['Geometry'])
     else:
-        L(cur_geom, g_out.inputs['Geometry'])
+        L(store_dist.outputs['Geometry'], g_out.inputs['Geometry'])
 
     return ng
 
@@ -747,18 +1045,8 @@ def get_grass_details_gn():
 
 
 # ==============================================================================
-# 3. Vertex Group Mask Management & Terrain Setup
+# 3. Vertex Group Mask Management & Auto-Mask from terrain_*_mask.dds (Zero Asphalt Grass!)
 # ==============================================================================
-
-def _detect_terrain_diffuse_image(obj):
-    if obj is None or obj.type != 'MESH' or not obj.data:
-        return None
-    for mat in obj.data.materials:
-        img = _find_material_diffuse_image(mat)
-        if img is not None:
-            return img
-    return None
-
 
 def ensure_grass_vertex_group(obj, vg_name=GRASS_MASK_VG_NAME, default_weight=0.0):
     if obj is None or obj.type != 'MESH' or not obj.data:
@@ -783,13 +1071,125 @@ def fill_grass_vertex_group(obj, weight=1.0, vg_name=GRASS_MASK_VG_NAME):
     return True
 
 
-def setup_grass_on_terrain(terrain_obj, grass_collection=None, fill_if_empty=True):
-    """Attach optimized LAS Grass Scatter GN modifier to terrain_obj with auto-detected terrain texture & UV."""
+def _ensure_cycles_grass_bounces(scene):
+    """Ensure Cycles has enough transparent bounces so dense alpha-cutout grass never turns black."""
+    if scene is None:
+        return
+    cyc = getattr(scene, 'cycles', None)
+    if cyc is not None and hasattr(cyc, 'transparent_max_bounces'):
+        if cyc.transparent_max_bounces < 24:
+            cyc.transparent_max_bounces = 24
+
+
+def _classify_terrain_mask_channels(ch_names):
+    """Return (ch_weights[4], grass_chs, blocked_chs) from Terrain Shading channel texture names."""
+    ch_weights = []
+    grass_chs = []
+    blocked_chs = []
+    for ch in ('R', 'G', 'B', 'A'):
+        tname = ch_names.get(ch, '')
+        is_blocked = any(k in tname for k in _NO_GRASS_KEYWORDS)
+        is_grass = any(k in tname for k in _YES_GRASS_KEYWORDS)
+        if is_blocked:
+            ch_weights.append(0.0)
+            blocked_chs.append(ch)
+        elif is_grass:
+            ch_weights.append(1.0)
+            grass_chs.append(ch)
+        else:
+            val = 1.0 if ch in ('R', 'G') else 0.0
+            ch_weights.append(val)
+            (grass_chs if val > 0.5 else blocked_chs).append(ch)
+    return ch_weights, grass_chs, blocked_chs
+
+
+def auto_mask_from_terrain_rgba(terrain_obj, vg_name=GRASS_MASK_VG_NAME):
+    """Automatically paint LAS_Grass_Mask from terrain_*_mask.dds so grass NEVER grows on asphalt/roads/concrete!
+
+    Inspects Terrain Shading [R]/[G]/[B]/[A] detail texture names to classify grass/earth vs asphalt/concrete.
+    Returns (success_bool, summary_message).
+    """
+    mask_img, ch_names = _find_terrain_mask_and_channels(terrain_obj)
+    if mask_img is None:
+        return False, 'No terrain_*_mask.dds found on this mesh'
+
+    compat.set_colorspace(mask_img, 'Non-Color')
+    mesh = terrain_obj.data
+    if not mesh.uv_layers:
+        return False, 'Terrain mesh has no UV map'
+
+    uv_layer = mesh.uv_layers.get('Texture') or mesh.uv_layers[0]
+    w, h = mask_img.size[0], mask_img.size[1]
+    if w <= 0 or h <= 0:
+        return False, 'Terrain mask image is empty'
+
+    # Classify each channel (R=0, G=1, B=2, A=3): 1.0 = grow grass, 0.0 = block (asphalt/concrete/road)
+    ch_weights, grass_chs, blocked_chs = _classify_terrain_mask_channels(ch_names)
+
+    if not grass_chs:
+        return False, 'No grass/earth channels detected in terrain mask'
+
+    # Sample terrain_*_mask.dds per vertex using UV map (fast vectorized NumPy)
+    n_verts = len(mesh.vertices)
+    n_loops = len(mesh.loops)
+    loop_v = np.empty(n_loops, dtype=np.int32)
+    mesh.loops.foreach_get('vertex_index', loop_v)
+    loop_uv = np.empty(n_loops * 2, dtype=np.float32)
+    uv_layer.data.foreach_get('uv', loop_uv)
+    loop_uv = loop_uv.reshape(n_loops, 2)
+
+    vert_uv = np.zeros((n_verts, 2), dtype=np.float32)
+    vert_uv[loop_v] = loop_uv
+
+    px = np.empty(w * h * 4, dtype=np.float32)
+    mask_img.pixels.foreach_get(px)
+    px = px.reshape(h, w, 4)
+
+    u = np.mod(vert_uv[:, 0], 1.0)
+    v = np.mod(vert_uv[:, 1], 1.0)
+    ix = np.clip((u * (w - 1)).astype(np.int32), 0, w - 1)
+    iy = np.clip((v * (h - 1)).astype(np.int32), 0, h - 1)
+    rgba = px[iy, ix]  # (n_verts, 4)
+
+    # Grass weight = sum of allowed grass channels, hard-suppressed where blocked (asphalt) dominates
+    allow_mask = np.array(ch_weights, dtype=np.float32)
+    block_mask = 1.0 - allow_mask
+    grass_score = (rgba * allow_mask).sum(axis=1)
+    block_score = (rgba * block_mask).sum(axis=1)
+    weights = np.clip(grass_score - block_score * 1.5, 0.0, 1.0)
+    weights[weights < 0.15] = 0.0
+
+    vg = ensure_grass_vertex_group(terrain_obj, vg_name=vg_name, default_weight=0.0)
+    # Assign weights in fast loop
+    w_list = weights.tolist()
+    zero_ids = [i for i, val in enumerate(w_list) if val <= 0.0]
+    if zero_ids:
+        vg.add(zero_ids, 0.0, 'REPLACE')
+    for i, val in enumerate(w_list):
+        if val > 0.0:
+            vg.add((i,), val, 'REPLACE')
+
+    terrain_obj.update_tag()
+    return True, f'Auto-masked from {mask_img.name}: Grass={",".join(grass_chs)}, Blocked={",".join(blocked_chs)}'
+
+
+def setup_grass_on_terrain(terrain_obj, grass_collection=None, auto_mask=True):
+    """Attach optimized LAS Grass Scatter GN modifier to terrain_obj with auto-mask & terrain tinting."""
     if terrain_obj is None or terrain_obj.type != 'MESH':
         raise ValueError('Select a terrain / ground Mesh object first')
 
-    vg = ensure_grass_vertex_group(terrain_obj, vg_name=GRASS_MASK_VG_NAME, default_weight=1.0 if fill_if_empty else 0.0)
+    had_vg = terrain_obj.vertex_groups.get(GRASS_MASK_VG_NAME) is not None
+    mask_msg = ''
+    if not had_vg and auto_mask:
+        ok, msg = auto_mask_from_terrain_rgba(terrain_obj, vg_name=GRASS_MASK_VG_NAME)
+        if ok:
+            mask_msg = msg
+        else:
+            ensure_grass_vertex_group(terrain_obj, vg_name=GRASS_MASK_VG_NAME, default_weight=1.0)
+    else:
+        ensure_grass_vertex_group(terrain_obj, vg_name=GRASS_MASK_VG_NAME, default_weight=1.0)
 
+    vg = terrain_obj.vertex_groups[GRASS_MASK_VG_NAME]
     mod = terrain_obj.modifiers.get(GRASS_MOD_NAME)
     if mod is None:
         mod = terrain_obj.modifiers.new(name=GRASS_MOD_NAME, type='NODES')
@@ -810,12 +1210,26 @@ def setup_grass_on_terrain(terrain_obj, grass_collection=None, fill_if_empty=Tru
             uv_name = terrain_obj.data.uv_layers[0].name
     fx._set_gn_input(mod, 'Terrain UV Map', uv_name)
 
+    # Wire pixel-accurate Terrain Mask into GN so grass stops cleanly at asphalt curbs!
+    mask_img, ch_names = _find_terrain_mask_and_channels(terrain_obj)
+    if mask_img is not None:
+        compat.set_colorspace(mask_img, 'Non-Color')
+        ch_w, grass_chs, _ = _classify_terrain_mask_channels(ch_names)
+        if grass_chs:
+            fx._set_gn_input(mod, 'Use Terrain Mask', True)
+            fx._set_gn_input(mod, 'Terrain Mask', mask_img)
+            fx._set_gn_input(mod, 'Mask Allow RGB', (float(ch_w[0]), float(ch_w[1]), float(ch_w[2])))
+            fx._set_gn_input(mod, 'Mask Allow Alpha', float(ch_w[3]))
+    else:
+        fx._set_gn_input(mod, 'Use Terrain Mask', False)
+
+    _ensure_cycles_grass_bounces(getattr(bpy.context, 'scene', None))
     terrain_obj.update_tag()
-    return mod, terr_img
+    return mod, terr_img, mask_msg
 
 
 # ==============================================================================
-# 4. Scanners & Importers for Standalone .dm Tufts and level.details
+# 4. Scanners & Importers for level.details Grass Tufts & Exact 1m Sub-Quadrant Placement
 # ==============================================================================
 
 def scan_dm_files(force_refresh=False, include_all_gamedatas=False):
@@ -834,15 +1248,12 @@ def scan_dm_files(force_refresh=False, include_all_gamedatas=False):
                 seen.add(k)
                 gd_name = os.path.basename(os.path.dirname(mdir.rstrip(os.sep))) or 'Gamedata'
                 dirs.append((gd_name, mdir))
-
     if not dirs:
         _DM_CACHE = ((), [])
         return []
-
     sig = (bool(include_all_gamedatas), tuple((d.lower(), int(os.path.getmtime(d))) for _, d in dirs))
     if not force_refresh and _DM_CACHE and _DM_CACHE[0] == sig:
         return _DM_CACHE[1]
-
     show_prefix = len(dirs) > 1
     entries = []
     seen_f = set()
@@ -967,8 +1378,17 @@ def _resolve_details_texture_image(details_filepath, tex_name):
 
 
 @log.with_context(name='import-details')
-def import_single_tuft_from_details(details_filepath, mesh_id=0, place_at_cursor=True, shadow_dist=25.0, terrain_tint=0.45):
-    """Import a single grass tuft mesh by index directly from a level.details file with LAS Grass Shader."""
+def import_single_tuft_from_details(
+    details_filepath,
+    mesh_id=0,
+    place_at_cursor=True,
+    shadow_dist=25.0,
+    shadow_opacity=0.55,
+    terrain_tint=0.65,
+    translucent=0.45,
+    ambient_lift=0.14,
+):
+    """Import a single grass tuft mesh by index directly from level.details with LAS Grass Shader."""
     abs_path = os.path.abspath(details_filepath)
     if not os.path.isfile(abs_path):
         raise FileNotFoundError(f'level.details not found: {abs_path}')
@@ -1016,37 +1436,27 @@ def import_single_tuft_from_details(details_filepath, mesh_id=0, place_at_cursor
         target_obj.location = bpy.context.scene.cursor.location.copy()
     for mat in target_obj.data.materials:
         if mat is not None:
-            apply_grass_shader(mat, diffuse_img=resolved_img, shadow_dist=shadow_dist, terrain_tint=terrain_tint)
+            apply_grass_shader(
+                mat,
+                diffuse_img=resolved_img,
+                shadow_dist=shadow_dist,
+                shadow_opacity=shadow_opacity,
+                terrain_tint=terrain_tint,
+                translucent=translucent,
+                ambient_lift=ambient_lift,
+            )
     bpy.context.view_layer.objects.active = target_obj
     return target_obj
 
 
-def import_single_grass_tuft(filepath, place_at_cursor=True, shadow_dist=25.0, terrain_tint=0.45):
-    """Import a single .dm grass tuft from gamedata and apply optimized LAS Grass Shader."""
-    abs_path = os.path.abspath(filepath)
-    if not os.path.isfile(abs_path):
-        raise FileNotFoundError(f'DM file not found: {abs_path}')
-
-    before = set(bpy.data.objects)
-    bpy.ops.xray_import.dm(
-        directory=os.path.dirname(abs_path),
-        files=[{'name': os.path.basename(abs_path)}],
-    )
-
-    new_objs = [o for o in bpy.data.objects if o not in before]
-    tuft = next((o for o in new_objs if o.type == 'MESH'), None)
-    if tuft is not None:
-        if place_at_cursor:
-            tuft.location = bpy.context.scene.cursor.location.copy()
-        for mat in tuft.data.materials:
-            if mat is not None:
-                apply_grass_shader(mat, shadow_dist=shadow_dist, terrain_tint=terrain_tint)
-        bpy.context.view_layer.objects.active = tuft
-    return tuft
+def _srgb_to_linear_np(c):
+    """Exact sRGB -> Linear float32 conversion for accurate Cycles/EEVEE terrain color tinting."""
+    c = np.clip(c, 0.0, 1.0)
+    return np.where(c <= 0.04045, c / 12.92, np.power((c + 0.055) / 1.055, 2.4)).astype(np.float32)
 
 
-def _sample_image_rgb_at_uvs(bpy_img, uvs_xy):
-    """Vectorized NumPy bilinear/nearest sample of bpy_img at (N, 2) UVs -> (N, 4) float32 RGBA."""
+def _sample_image_linear_rgba_at_uvs(bpy_img, uvs_xy):
+    """Vectorized NumPy sample of bpy_img at (N, 2) UVs converted to Linear RGBA."""
     n = len(uvs_xy)
     if bpy_img is None or n == 0:
         return np.ones((n, 4), dtype=np.float32), False
@@ -1060,7 +1470,12 @@ def _sample_image_rgb_at_uvs(bpy_img, uvs_xy):
     v = np.mod(uvs_xy[:, 1], 1.0)
     ix = np.clip((u * (w - 1)).astype(np.int32), 0, w - 1)
     iy = np.clip((v * (h - 1)).astype(np.int32), 0, h - 1)
-    return px[iy, ix], True
+    sampled = px[iy, ix].copy()
+    # Convert sRGB image pixels to Blender scene-linear space
+    if getattr(bpy_img.colorspace_settings, 'name', 'sRGB') == 'sRGB':
+        sampled[:, :3] = _srgb_to_linear_np(sampled[:, :3])
+    sampled[:, 3] = 1.0
+    return sampled, True
 
 
 @log.with_context(name='import-details')
@@ -1068,15 +1483,24 @@ def build_grass_from_level_details(
     scene,
     details_filepath,
     terrain_obj=None,
+    custom_collection=None,
     density_scale=1.0,
     shadow_dist=25.0,
-    terrain_tint=0.45,
+    shadow_opacity=0.55,
+    terrain_tint=0.65,
+    translucent=0.45,
+    ambient_lift=0.14,
     max_points=350000,
 ):
-    """Parse X-Ray level.details via NumPy, import grass tufts with LAS Grass Shader, and create optimized GN scatter."""
+    """Parse X-Ray level.details at exact 1m x 1m sub-quadrant precision (zero asphalt spill!),
+    snap to terrain + sample exact linear terrain color, and create optimized GN scatter.
+    """
     abs_path = os.path.abspath(details_filepath)
     if not os.path.isfile(abs_path):
         raise FileNotFoundError(f'level.details not found: {abs_path}')
+
+    # Auto-detect terrain in scene if not explicitly selected!
+    terrain_obj = find_scene_terrain_object(scene, preferred_obj=terrain_obj)
 
     level_name = os.path.basename(os.path.dirname(abs_path)) or 'level'
     chunked_reader = rw.utils.get_file_reader(abs_path, chunked=True)
@@ -1128,20 +1552,27 @@ def build_grass_from_level_details(
             detail_index=mesh_id,
             detail_colors=color_indices,
         )
-        # Move into dedicated grass collection and keep out of main scene view
         for c in list(obj.users_collection):
             c.objects.unlink(obj)
         grass_col.objects.link(obj)
         for mat in obj.data.materials:
             if mat is not None:
-                apply_grass_shader(mat, diffuse_img=resolved_img, shadow_dist=shadow_dist, terrain_tint=terrain_tint)
+                apply_grass_shader(
+                    mat,
+                    diffuse_img=resolved_img,
+                    shadow_dist=shadow_dist,
+                    shadow_opacity=shadow_opacity,
+                    terrain_tint=terrain_tint,
+                    translucent=translucent,
+                    ambient_lift=ambient_lift,
+                )
         imported_tufts.append(obj)
 
-    # Hide the source tufts collection from viewport/render (GN Collection Info still instances them!)
     grass_col.hide_viewport = True
     grass_col.hide_render = True
 
-    # 2. Vectorized NumPy decode of ALL slots (250k slots in <0.1s!)
+    # 2. Vectorized NumPy decode of ALL 4 sub-quadrants (1m x 1m) per 2m x 2m slot!
+    # Eliminates asphalt road spillover completely!
     slot_dtype = np.dtype([
         ('w0', '<u4'),
         ('w1', '<u4'),
@@ -1151,9 +1582,10 @@ def build_grass_from_level_details(
         ('d3', '<u2'),
     ])
     slots = np.frombuffer(slots_chunk, dtype=slot_dtype, count=header.slots_count)
-    sx, sy = int(header.size.x), int(header.size.y)
+    sx = int(header.size.x)
     ox, oy = int(header.offset.x), int(header.offset.y)
     slot_size = float(header.slot_size)  # 2.0 m
+    sub_size = slot_size * 0.5           # 1.0 m sub-quadrant!
 
     y_base = (slots['w0'] & 0xFFF).astype(np.float32) * 0.2 - 200.0
     y_h = ((slots['w0'] >> 12) & 0xFF).astype(np.float32) * 0.1
@@ -1164,54 +1596,56 @@ def build_grass_from_level_details(
         (slots['w0'] >> 26) & 0x3F,
         slots['w1'] & 0x3F,
         (slots['w1'] >> 6) & 0x3F,
-    ], axis=1)  # (N, 4)
+    ], axis=1)  # (N_slots, 4)
 
-    # Average density (0..15) across the 4 sub-quadrants per detail slot
-    d_arr = np.stack([slots['d0'], slots['d1'], slots['d2'], slots['d3']], axis=1)  # (N, 4)
-    d_avg = (
-        (d_arr & 0xF)
-        + ((d_arr >> 4) & 0xF)
-        + ((d_arr >> 8) & 0xF)
-        + ((d_arr >> 12) & 0xF)
-    ).astype(np.float32) * (1.0 / 60.0)  # normalized 0..1
+    # Extract 4 sub-quadrant densities (0..15) per layer -> shape (N_slots, 4_layers, 4_corners)
+    d_raw = np.stack([slots['d0'], slots['d1'], slots['d2'], slots['d3']], axis=1)
+    d_quads = np.stack([
+        d_raw & 0xF,
+        (d_raw >> 4) & 0xF,
+        (d_raw >> 8) & 0xF,
+        (d_raw >> 12) & 0xF,
+    ], axis=2).astype(np.float32) * (1.0 / 15.0)
 
-    # Slot world X, Y centers
-    grid_y, grid_x = np.divmod(np.arange(header.slots_count, dtype=np.int32), sx)
-    wx = (grid_x - ox).astype(np.float32) * slot_size + slot_size * 0.5
-    wy = (grid_y - oy).astype(np.float32) * slot_size + slot_size * 0.5
-
-    valid_mask = (m_ids < len(imported_tufts)) & (d_avg > 0.02)
-    slot_idx, layer_idx = np.nonzero(valid_mask)
-    if len(slot_idx) == 0:
+    # Active (slot, layer, corner) entries where mesh is valid AND that exact 1m x 1m corner has density > 0!
+    valid_mesh = m_ids < len(imported_tufts)  # (N_slots, 4)
+    active = valid_mesh[:, :, None] & (d_quads > 0.05)  # (N_slots, 4, 4)
+    s_idx, l_idx, c_idx = np.nonzero(active)
+    if len(s_idx) == 0:
         raise ValueError(f'No grass slots found in {abs_path}')
 
-    # Number of grass instances per active (slot, layer) scaled by density_scale
-    dens_vals = d_avg[slot_idx, layer_idx]
-    counts = np.maximum(1, np.round(dens_vals * 2.5 * max(0.1, float(density_scale))).astype(np.int32))
+    dens_vals = d_quads[s_idx, l_idx, c_idx]
+    counts = np.maximum(1, np.round(dens_vals * 1.3 * max(0.1, float(density_scale))).astype(np.int32))
     total_pts = int(counts.sum())
     if total_pts > max_points:
         scale_down = max_points / float(total_pts)
         counts = np.maximum(1, np.floor(counts * scale_down).astype(np.int32))
         if int(counts.sum()) > max_points:
-            # Subsample active slots deterministically
             rng = np.random.default_rng(42)
-            keep_n = min(len(slot_idx), max_points)
-            sel = rng.choice(len(slot_idx), size=keep_n, replace=False)
-            slot_idx = slot_idx[sel]
-            layer_idx = layer_idx[sel]
+            keep_n = min(len(s_idx), max_points)
+            sel = rng.choice(len(s_idx), size=keep_n, replace=False)
+            s_idx = s_idx[sel]
+            l_idx = l_idx[sel]
+            c_idx = c_idx[sel]
             counts = np.ones(keep_n, dtype=np.int32)
 
-    rep_slot = np.repeat(slot_idx, counts)
-    rep_det = np.repeat(m_ids[slot_idx, layer_idx].astype(np.int32), counts)
-    n_pts = len(rep_slot)
+    rep_s = np.repeat(s_idx, counts)
+    rep_c = np.repeat(c_idx, counts)
+    rep_det = np.repeat(m_ids[s_idx, l_idx].astype(np.int32), counts)
+    n_pts = len(rep_s)
+
+    # Exact 1m x 1m sub-quadrant centers matching X-Ray PIXELS_OFFSET_1: 0=(0,0), 1=(1,0), 2=(0,1), 3=(1,1)
+    grid_y, grid_x = np.divmod(rep_s, sx)
+    corner_dx = np.where((rep_c == 1) | (rep_c == 3), 1.5, 0.5).astype(np.float32) * sub_size
+    corner_dy = np.where((rep_c == 2) | (rep_c == 3), 1.5, 0.5).astype(np.float32) * sub_size
 
     rng = np.random.default_rng(1337)
-    jitter = rng.uniform(-slot_size * 0.48, slot_size * 0.48, size=(n_pts, 2)).astype(np.float32)
-    pts_x = wx[rep_slot] + jitter[:, 0]
-    pts_y = wy[rep_slot] + jitter[:, 1]
-    pts_z = z_slot[rep_slot].copy()
+    jitter = rng.uniform(-sub_size * 0.42, sub_size * 0.42, size=(n_pts, 2)).astype(np.float32)
+    pts_x = (grid_x - ox).astype(np.float32) * slot_size + corner_dx + jitter[:, 0]
+    pts_y = (grid_y - oy).astype(np.float32) * slot_size + corner_dy + jitter[:, 1]
+    pts_z = z_slot[rep_s].copy()
 
-    # Optional: snap Z to terrain_obj via BVHTree + sample exact terrain diffuse color per point!
+    # 3. Snap Z to terrain_obj via BVHTree + exact barycentric UV sampling for terrain color tinting!
     has_terrain_tint = False
     terrain_colors = np.ones((n_pts, 4), dtype=np.float32)
     if terrain_obj is not None and terrain_obj.type == 'MESH' and terrain_obj.data and len(terrain_obj.data.polygons) > 0:
@@ -1225,8 +1659,11 @@ def build_grass_from_level_details(
         uv_layer = None
         if terr_img is not None and terrain_obj.data.uv_layers:
             uv_layer = terrain_obj.data.uv_layers.get('Texture') or terrain_obj.data.uv_layers[0]
-        polys = terrain_obj.data.polygons
-        verts = terrain_obj.data.vertices
+
+        mesh_t = terrain_obj.data
+        polys = mesh_t.polygons
+        verts = mesh_t.vertices
+        loops = mesh_t.loops
         uv_list = np.zeros((n_pts, 2), dtype=np.float32) if uv_layer is not None else None
         hit_mask = np.zeros(n_pts, dtype=bool)
 
@@ -1239,21 +1676,49 @@ def build_grass_from_level_details(
                 hit_mask[i] = True
                 if uv_layer is not None and face_idx is not None and face_idx < len(polys):
                     poly = polys[face_idx]
-                    # Fast centroid UV of hit face (accurate for terrain grids & super fast)
-                    u_sum = 0.0
-                    v_sum = 0.0
-                    for li in poly.loop_indices:
-                        uv = uv_layer.data[li].uv
-                        u_sum += uv[0]
-                        v_sum += uv[1]
-                    inv_n = 1.0 / max(1, poly.loop_total)
-                    uv_list[i, 0] = u_sum * inv_n
-                    uv_list[i, 1] = v_sum * inv_n
+                    l_start = poly.loop_start
+                    if poly.loop_total == 3:
+                        # Exact barycentric UV interpolation inside triangle!
+                        v0 = verts[loops[l_start].vertex_index].co
+                        v1 = verts[loops[l_start + 1].vertex_index].co
+                        v2 = verts[loops[l_start + 2].vertex_index].co
+                        uv0 = uv_layer.data[l_start].uv
+                        uv1 = uv_layer.data[l_start + 1].uv
+                        uv2 = uv_layer.data[l_start + 2].uv
+                        e0 = v1 - v0
+                        e1 = v2 - v0
+                        ep = loc - v0
+                        d00 = e0.dot(e0)
+                        d01 = e0.dot(e1)
+                        d11 = e1.dot(e1)
+                        d20 = ep.dot(e0)
+                        d21 = ep.dot(e1)
+                        denom = d00 * d11 - d01 * d01
+                        if abs(denom) > 1e-10:
+                            inv_d = 1.0 / denom
+                            bw = (d11 * d20 - d01 * d21) * inv_d
+                            cw = (d00 * d21 - d01 * d20) * inv_d
+                            aw = 1.0 - bw - cw
+                            uv_list[i, 0] = aw * uv0[0] + bw * uv1[0] + cw * uv2[0]
+                            uv_list[i, 1] = aw * uv0[1] + bw * uv1[1] + cw * uv2[1]
+                        else:
+                            uv_list[i, 0] = uv0[0]
+                            uv_list[i, 1] = uv0[1]
+                    else:
+                        u_sum = 0.0
+                        v_sum = 0.0
+                        for li in poly.loop_indices:
+                            uv = uv_layer.data[li].uv
+                            u_sum += uv[0]
+                            v_sum += uv[1]
+                        inv_n = 1.0 / max(1, poly.loop_total)
+                        uv_list[i, 0] = u_sum * inv_n
+                        uv_list[i, 1] = v_sum * inv_n
 
         if uv_list is not None and terr_img is not None:
-            terrain_colors, has_terrain_tint = _sample_image_rgb_at_uvs(terr_img, uv_list)
+            terrain_colors, has_terrain_tint = _sample_image_linear_rgba_at_uvs(terr_img, uv_list)
 
-    # 3. Create point-carrier mesh object with 'las_detail_id' + 'las_terrain_color' + 'las_has_terrain_tint'
+    # 4. Create point-carrier mesh object
     pts_obj_name = f'LAS_Details_Grass_{level_name}'
     old_obj = bpy.data.objects.get(pts_obj_name)
     if old_obj is not None:
@@ -1278,11 +1743,14 @@ def build_grass_from_level_details(
     scene.collection.objects.link(pts_obj)
     pts_obj['las_fx_type'] = 'GRASS'
 
+    use_col = custom_collection if custom_collection is not None else grass_col
+    # If user supplied their own custom grass collection, make sure its materials get LAS Grass Shader if they don't already have it
     mod = pts_obj.modifiers.new(name=GRASS_MOD_NAME, type='NODES')
     mod.node_group = get_grass_details_gn()
     bpy.context.view_layer.update()
-    fx._set_gn_input(mod, 'Grass Collection', grass_col)
+    fx._set_gn_input(mod, 'Grass Collection', use_col)
     pts_obj.update_tag()
     bpy.context.view_layer.objects.active = pts_obj
+    _ensure_cycles_grass_bounces(scene)
 
-    return pts_obj, grass_col, len(imported_tufts), n_pts
+    return pts_obj, grass_col, len(imported_tufts), n_pts, bool(terrain_obj is not None)

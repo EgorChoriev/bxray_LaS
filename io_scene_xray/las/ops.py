@@ -334,8 +334,10 @@ def _get_level_details_enum_items(self, context):
 def _on_grass_shader_param_changed(self, context):
     grass.update_all_grass_shaders(
         shadow_dist=self.grass_shadow_distance,
+        shadow_opacity=self.grass_shadow_opacity,
         terrain_tint=self.grass_terrain_tint,
         translucent=self.grass_translucent,
+        ambient_lift=self.grass_ambient_lift,
     )
 
 
@@ -923,10 +925,19 @@ class LASSceneSettings(bpy.types.PropertyGroup):
         subtype='DISTANCE',
         update=_on_grass_shader_param_changed,
     )
+    grass_shadow_opacity: bpy.props.FloatProperty(
+        name='Shadow Opacity',
+        description='Softness of grass shadow cast onto terrain (0 = no shadows / max FPS, 0.45 = soft game shadow, 1 = dark)',
+        default=0.45,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+        update=_on_grass_shader_param_changed,
+    )
     grass_terrain_tint: bpy.props.FloatProperty(
         name='Terrain Color Tint',
         description='Blend grass tuft albedo with the terrain color directly underneath it (like X-Ray Engine)',
-        default=0.45,
+        default=0.65,
         min=0.0,
         max=1.0,
         subtype='FACTOR',
@@ -934,8 +945,17 @@ class LASSceneSettings(bpy.types.PropertyGroup):
     )
     grass_translucent: bpy.props.FloatProperty(
         name='Translucency',
-        description='Sunlit grass translucency intensity',
-        default=0.35,
+        description='Sunlit grass translucency glow (energy-safe, never turns grass black)',
+        default=0.45,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+        update=_on_grass_shader_param_changed,
+    )
+    grass_ambient_lift: bpy.props.FloatProperty(
+        name='Ambient Lift',
+        description='Soft X-Ray hemisphere ambient fill to eliminate harsh dark self-shadowing inside dense tufts',
+        default=0.16,
         min=0.0,
         max=1.0,
         subtype='FACTOR',
@@ -1311,7 +1331,7 @@ class LAS_OT_refresh_grass_lists(bpy.types.Operator):
 class LAS_OT_setup_grass_mask(bpy.types.Operator):
     bl_idname = 'las.setup_grass_mask'
     bl_label = 'Add / Update Grass on Mesh'
-    bl_description = 'Add optimized LAS Grass Scatter Geometry Nodes to active terrain/mesh with Vertex Group mask & terrain tinting'
+    bl_description = 'Add optimized LAS Grass Scatter Geometry Nodes with auto-asphalt mask & terrain color tinting'
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -1321,13 +1341,40 @@ class LAS_OT_setup_grass_mask(bpy.types.Operator):
             self.report({'WARNING'}, 'Select a terrain or ground Mesh object first')
             return {'CANCELLED'}
         try:
-            mod, terr_img = grass.setup_grass_on_terrain(obj, grass_collection=settings.grass_collection)
+            mod, terr_img, mask_msg = grass.setup_grass_on_terrain(obj, grass_collection=settings.grass_collection)
         except Exception as err:
             self.report({'ERROR'}, str(err))
             return {'CANCELLED'}
-        tex_info = f' (tint: {terr_img.name})' if terr_img else ''
-        self.report({'INFO'}, f'Applied {mod.name} to {obj.name}{tex_info}')
+        parts = [f'Applied {mod.name} to {obj.name}']
+        if terr_img:
+            parts.append(f'tint: {terr_img.name}')
+        if mask_msg:
+            parts.append(mask_msg)
+        self.report({'INFO'}, ' | '.join(parts))
         return {'FINISHED'}
+
+
+class LAS_OT_auto_mask_grass_terrain(bpy.types.Operator):
+    bl_idname = 'las.auto_mask_grass_terrain'
+    bl_label = 'Auto-Mask (No Asphalt)'
+    bl_description = 'Automatically mask out asphalt, concrete & roads from terrain_*_mask.dds into LAS_Grass_Mask'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        obj = context.active_object
+        if obj is None or obj.type != 'MESH':
+            obj = grass.find_scene_terrain_object(context.scene)
+        if obj is None or obj.type != 'MESH':
+            self.report({'WARNING'}, 'Select a terrain Mesh object first')
+            return {'CANCELLED'}
+        prev_mode = obj.mode
+        if prev_mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        ok, msg = grass.auto_mask_from_terrain_rgba(obj)
+        if prev_mode == 'WEIGHT_PAINT':
+            bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+        self.report({'INFO'} if ok else {'WARNING'}, msg)
+        return {'FINISHED'} if ok else {'CANCELLED'}
 
 
 class LAS_OT_paint_grass_mask(bpy.types.Operator):
@@ -1397,7 +1444,10 @@ class LAS_OT_import_grass_tuft(bpy.types.Operator):
                 mesh_id=int(tuft_id),
                 place_at_cursor=True,
                 shadow_dist=settings.grass_shadow_distance,
+                shadow_opacity=settings.grass_shadow_opacity,
                 terrain_tint=settings.grass_terrain_tint,
+                translucent=settings.grass_translucent,
+                ambient_lift=settings.grass_ambient_lift,
             )
         except Exception as err:
             self.report({'ERROR'}, f'Grass tuft import failed: {err}')
@@ -1408,17 +1458,50 @@ class LAS_OT_import_grass_tuft(bpy.types.Operator):
 
 class LAS_OT_apply_grass_shader(bpy.types.Operator):
     bl_idname = 'las.apply_grass_shader'
-    bl_label = 'Apply Grass Shader to Selected'
-    bl_description = 'Convert selected grass/tuft mesh materials to optimized LAS Grass Shader (terrain tint + shadow distance)'
+    bl_label = 'Apply Grass Shader (Selected / Collection)'
+    bl_description = 'Convert selected grass meshes (or active Grass Collection tufts) to optimized LAS Grass Shader with terrain tint & soft shadows'
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         settings = context.scene.las_settings
-        objs = [o for o in context.selected_objects if o.type == 'MESH' and o.data]
-        if not objs and context.active_object and context.active_object.type == 'MESH':
-            objs = [context.active_object]
+
+        def _is_terrain_or_carrier(o):
+            if o.get('las_fx_type') == 'GRASS' or o.modifiers.get(grass.GRASS_MOD_NAME):
+                return True
+            if 'terrain' in (o.name or '').lower():
+                return True
+            return any(m and 'terrain' in (m.name or '').lower() for m in o.data.materials)
+
+        objs = [
+            o for o in context.selected_objects
+            if o.type == 'MESH' and o.data and not _is_terrain_or_carrier(o)
+        ]
+        # Fallback: apply to meshes in active Grass Collection (from active grass modifier or settings.grass_collection)
         if not objs:
-            self.report({'WARNING'}, 'Select one or more grass Mesh objects first')
+            col = settings.grass_collection
+            if col is None:
+                active = context.active_object
+                gobj = active if (active and active.type == 'MESH' and active.modifiers.get(grass.GRASS_MOD_NAME)) else None
+                if gobj is None:
+                    gobj = next((o for o in context.scene.objects if o.type == 'MESH' and o.modifiers.get(grass.GRASS_MOD_NAME)), None)
+                if gobj is not None:
+                    gmod = gobj.modifiers.get(grass.GRASS_MOD_NAME)
+                    if gmod and gmod.node_group:
+                        for item in gmod.node_group.interface.items_tree:
+                            if item.item_type == 'SOCKET' and item.in_out == 'INPUT' and item.name == 'Grass Collection':
+                                try:
+                                    col = getattr(gmod.properties.inputs, item.identifier).value
+                                except Exception:
+                                    try:
+                                        col = gmod[item.identifier]
+                                    except Exception:
+                                        pass
+                                break
+            if col is not None:
+                objs = [o for o in col.all_objects if o.type == 'MESH' and o.data]
+
+        if not objs:
+            self.report({'WARNING'}, 'Select grass tuft mesh(es) or set a Grass Collection first')
             return {'CANCELLED'}
         cnt = 0
         seen = set()
@@ -1429,17 +1512,20 @@ class LAS_OT_apply_grass_shader(bpy.types.Operator):
                     grass.apply_grass_shader(
                         mat,
                         shadow_dist=settings.grass_shadow_distance,
+                        shadow_opacity=settings.grass_shadow_opacity,
                         terrain_tint=settings.grass_terrain_tint,
+                        translucent=settings.grass_translucent,
+                        ambient_lift=settings.grass_ambient_lift,
                     )
                     cnt += 1
-        self.report({'INFO'}, f'Applied LAS Grass Shader to {cnt} material(s)')
+        self.report({'INFO'}, f'Applied LAS Grass Shader to {cnt} grass material(s)')
         return {'FINISHED'}
 
 
 class LAS_OT_load_level_details_grass(bpy.types.Operator):
     bl_idname = 'las.load_level_details_grass'
     bl_label = 'Load Grass from level.details'
-    bl_description = 'Import grass tufts and exact game placement/density maps from level.details (select terrain first for exact Z snap & terrain tinting)'
+    bl_description = 'Import grass tufts and exact 1m sub-quadrant game placement from level.details (auto-detects terrain for Z-snap & color tinting)'
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -1450,18 +1536,23 @@ class LAS_OT_load_level_details_grass(bpy.types.Operator):
             return {'CANCELLED'}
         terrain_obj = context.active_object if (context.active_object and context.active_object.type == 'MESH' and not context.active_object.get('las_fx_type')) else None
         try:
-            pts_obj, grass_col, n_tufts, n_pts = grass.build_grass_from_level_details(
+            pts_obj, grass_col, n_tufts, n_pts, has_terr = grass.build_grass_from_level_details(
                 context.scene,
                 path,
                 terrain_obj=terrain_obj,
+                custom_collection=settings.grass_collection,
                 density_scale=settings.grass_details_density,
                 shadow_dist=settings.grass_shadow_distance,
+                shadow_opacity=settings.grass_shadow_opacity,
                 terrain_tint=settings.grass_terrain_tint,
+                translucent=settings.grass_translucent,
+                ambient_lift=settings.grass_ambient_lift,
             )
         except Exception as err:
             self.report({'ERROR'}, f'level.details grass load failed: {err}')
             return {'CANCELLED'}
-        self.report({'INFO'}, f'Loaded {n_tufts} tuft species, {n_pts} grass points -> {pts_obj.name}')
+        terr_note = ' + terrain tint' if has_terr else ' (no terrain in scene)'
+        self.report({'INFO'}, f'Loaded {n_tufts} tuft species, {n_pts} grass points{terr_note} -> {pts_obj.name}')
         return {'FINISHED'}
 
 
@@ -2658,6 +2749,7 @@ classes = (
     LAS_OT_sync_particles_to_fog,
     LAS_OT_refresh_grass_lists,
     LAS_OT_setup_grass_mask,
+    LAS_OT_auto_mask_grass_terrain,
     LAS_OT_paint_grass_mask,
     LAS_OT_fill_grass_mask,
     LAS_OT_import_grass_tuft,
